@@ -1,0 +1,29 @@
+{
+  "name": "pixpilotai",
+  "version": "1.0.0",
+  "description": "PixPilotAI — 本地 AI 选片与修图桌面应用（企业级分层架构 monorepo）",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @pixpilot/desktop",
+    "build": "npm run build -w @pixpilot/desktop",
+    "preview": "npm run preview -w @pixpilot/desktop",
+    "typecheck": "npm run typecheck -w @pixpilot/contracts && npm run typecheck -w @pixpilot/desktop",
+    "lint": "npm run lint --workspaces --if-present",
+    "format": "npm run format --workspaces --if-present",
+    "setup:py": "bash scripts/setup-python.sh",
+    "build:native": "bash scripts/build-native.sh",
+    "test:engine": "engine/.venv/bin/python -m pytest engine -q"
+  },
+  "devDependencies": {
+    "eslint": "^9.9.0",
+    "eslint-plugin-react": "^7.35.0",
+    "prettier": "^3.3.3",
+    "typescript": "^5.6.2",
+    "typescript-eslint": "^8.3.0"
+  }
+}

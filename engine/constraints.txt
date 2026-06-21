@@ -1,0 +1,9 @@
+# Keep the sidecar on the NumPy 1.x ABI.
+#
+# insightface depends on opencv-python, and newer OpenCV wheels can pull NumPy 2.x.
+# NumPy 2.x breaks the current pydantic v1 sidecar path with:
+#   TypeError: Union[...] is not a generic class
+numpy==1.26.4
+opencv-python==4.10.0.84
+opencv-python-headless==4.10.0.84
+pydantic>=1.10,<2

@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+engine/.venv/
+
+# Build output
+out/
+apps/desktop/out/
+*.tsbuildinfo
+
+# Native build artifacts
+native/**/build/
+native/**/*.so
+native/**/*.pyd
+native/**/*.dylib
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Excluded from repo (per project decision)
+docs/
+prototype/
+
+# OS / editor
+.DS_Store
+*.log
+.idea/
+.vscode/

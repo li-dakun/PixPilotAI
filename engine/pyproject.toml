@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pixpilot-engine"
+version = "1.0.0"
+description = "PixPilotAI 本地推理与图像处理引擎（FastAPI + ONNX Runtime + C++ 图像引擎桥接）"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.5", "black>=24.0", "mypy>=1.8", "pytest>=8.0", "httpx>=0.27", "pybind11>=2.12"]
+
+[tool.setuptools]
+packages = ["pixpilot_engine"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+extend-exclude = [".venv", "**/__pycache__"]
+
+[tool.ruff.lint]
+# 选片/评分算法源自单体重构，部分历史风格暂放宽；以可运行优先。
+select = ["E", "F", "I", "UP"]
+ignore = ["E501", "E741", "UP006", "UP035"]
+
+[tool.ruff.lint.per-file-ignores]
+# 编辑器引擎的滤镜/影调预设用紧凑 r=;g=;b= 写法，保留其可读的数值排版。
+"pixpilot_engine/imaging/editor_engine.py" = ["E702"]
+
+[tool.black]
+line-length = 110
+target-version = ["py310"]
+extend-exclude = "/(\\.venv|native)/"
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+follow_imports = "silent"
+warn_unused_ignores = false
+exclude = ["\\.venv", "native"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+# 本机 Python 3.11.0b2(beta) 的 compile() 与 pytest 断言改写不兼容；关闭改写即可正常运行。
+# 正式版 Python 不受影响，仅损失断言失败时的详细差异输出。
+addopts = "--assert=plain"

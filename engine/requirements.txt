@@ -1,0 +1,11 @@
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=1.10,<2
+pillow>=10.3
+numpy==1.26.4
+rawpy>=0.21
+pillow-heif>=0.16
+mlx>=0.31
+onnxruntime>=1.26
+insightface==1.0.1
+opencv-python==4.10.0.84

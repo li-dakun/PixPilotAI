@@ -1,0 +1,14 @@
+# 仅用于 CI 的精简依赖：足够导入引擎、构建 C++ 扩展并跑 tests。
+# 重型/平台相关库（onnxruntime / insightface / mlx / rawpy / pillow-heif）在运行期惰性导入，
+# 单测不需要，故 CI 不安装，保持快速稳定。
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=1.10,<2
+pillow>=10.3
+numpy==1.26.4
+opencv-python-headless==4.10.0.84
+httpx>=0.27
+pytest>=8.0
+pybind11>=2.11,<3
+ruff>=0.5
+black>=24.0
