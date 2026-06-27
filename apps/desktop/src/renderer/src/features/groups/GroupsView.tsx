@@ -1,5 +1,6 @@
 // GroupsView（groups 切片）。从 AppShell 抽出，消费 AppStore。
 import { useMemo } from "react";
+import { STATUS_LABEL } from "../../shared/constants";
 import { fmtShot, fmtSpan } from "../../shared/format";
 import { useAppStore } from "../../app/store";
 
@@ -84,14 +85,16 @@ export function GroupsView(): React.JSX.Element {
                       <div className="gmininothumb" />
                     )}
                     <div className="ptags">
-                      {(byId.get(m.id)?.status ?? m.status) === "pick" && (
-                        <span className="ptag mini pick">精选</span>
-                      )}
+                      {(() => {
+                        const status = byId.get(m.id)?.status ?? m.status;
+                        return status !== "none" ? (
+                          <span className={`ptag mini ${status}`}>
+                            {STATUS_LABEL[status]}
+                          </span>
+                        ) : null;
+                      })()}
                       {Boolean(byId.get(m.id)?.favorite) && (
                         <span className="ptag mini fav">已收藏</span>
-                      )}
-                      {(byId.get(m.id)?.status ?? m.status) === "reject" && (
-                        <span className="ptag mini reject">淘汰</span>
                       )}
                     </div>
                     {m.total != null && (

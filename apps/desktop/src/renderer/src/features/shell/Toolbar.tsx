@@ -10,6 +10,8 @@ export function Toolbar(): React.JSX.Element {
     filter,
     sortBy,
     setSortBy,
+    gridColumns,
+    setGridColumns,
     groups,
     compareIds,
     prefTraining,
@@ -18,11 +20,14 @@ export function Toolbar(): React.JSX.Element {
     togglePreference,
     exportCurrent,
     openGroups,
-    pick,
     scanned,
-    total,
     hasProject,
+    info,
+    modelsStatus,
+    deepModelBusy,
+    toggleDeepModels,
   } = useAppStore();
+  const showGridSizeControl = view === "all" || view === "project";
 
   return (
     <div className="toolbar">
@@ -67,6 +72,27 @@ export function Toolbar(): React.JSX.Element {
         <option value="shot">拍摄时间</option>
         <option value="like">偏好度（为你推荐）</option>
       </select>
+      {showGridSizeControl && (
+        <label className="grid-size-control" title="调整每行并排展示的照片数量">
+          <span className="grid-size-icon" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+            <i />
+          </span>
+          <input
+            type="range"
+            min="2"
+            max="6"
+            step="1"
+            value={gridColumns}
+            disabled={!hasProject}
+            aria-label="每行照片数量"
+            onChange={(e) => setGridColumns(Number(e.target.value))}
+          />
+          <span className="grid-size-value">{gridColumns}</span>
+        </label>
+      )}
       <button
         className={`btn small ${prefActive ? "on" : ""}`}
         onClick={togglePreference}
@@ -84,6 +110,40 @@ export function Toolbar(): React.JSX.Element {
           导出{filter === "pick" ? "精选推荐" : "已收藏"}
         </button>
       )}
+      <span className="grow" />
+      <div className="top-system">
+        <span
+          className="gpu-chip on"
+          title={
+            modelsStatus?.gpu?.supported
+              ? `GPU 模式：${modelsStatus.gpu.providers.join(" / ")}`
+              : modelsStatus?.gpu?.notes?.join("；") ||
+                "未检测到可用 GPU 深度模型模式"
+          }
+        >
+          CPU 可用
+        </span>
+        <button
+          className={`deep-toggle ${modelsStatus?.deep_enabled ? "on" : ""}`}
+          onClick={() => void toggleDeepModels()}
+          disabled={deepModelBusy}
+          title={
+            modelsStatus?.deep_enabled
+              ? "关闭深度模型增强"
+              : "开启深度模型增强，会先检测 GPU 推理模式"
+          }
+        >
+          {deepModelBusy
+            ? "检测中..."
+            : modelsStatus?.deep_enabled
+              ? "深度模型已开"
+              : "开启深度模型"}
+        </button>
+        <span className="mode">
+          {modelsStatus?.deep_enabled ? "混合模型模式" : "CPU 纯算法"}
+          {info?.caps.rawpy ? " · RAW 已启用" : ""}
+        </span>
+      </div>
     </div>
   );
 }

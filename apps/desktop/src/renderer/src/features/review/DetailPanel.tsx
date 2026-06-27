@@ -24,21 +24,18 @@ export function DetailPanel(): React.JSX.Element {
     port,
     total,
     repOf,
-    detailCollapsed,
-    setDetailCollapsed,
+    setSelected,
   } = useAppStore();
 
   return (
-    <aside className={`detail ${detailCollapsed ? "collapsed" : ""}`}>
-      <div className="detail-head">
-        <button
-          className="detail-toggle"
-          onClick={() => setDetailCollapsed((v) => !v)}
-          title={detailCollapsed ? "展开右侧详情" : "隐藏右侧详情"}
-        >
-          {detailCollapsed ? "‹" : "›"}
-        </button>
-      </div>
+    <aside className="detail">
+      <button
+        className="detail-toggle"
+        onClick={() => setSelected(null)}
+        title="隐藏右侧详情"
+      >
+        ›
+      </button>
       <div className="detail-body">
         {!detail ? (
           <div className="detail-empty">
@@ -296,16 +293,6 @@ export function DetailPanel(): React.JSX.Element {
           <div className="dsec">AI 分析</div>
           <div className="aireason">{aiSummary(detail, repOf(detail.id))}</div>
 
-          <div className="dsec">所属分组</div>
-          <div
-            className="aireason"
-            title={`${detail.category || "未识别主题"} · 相薄「${detail.album_name || "—"}」`}
-          >
-            {detail.group
-              ? `相似组 #${String(detail.group.group_id).padStart(3, "0")}（${detail.group.size} 张）· 组内第 ${detail.group.rank + 1}${repOf(detail.id) ? " · 代表" : ""}`
-              : "独立照片（未入相似组）"}
-          </div>
-
           {modelsStatus?.deep_enabled && (
             <>
               <div className="dsec">
@@ -319,8 +306,8 @@ export function DetailPanel(): React.JSX.Element {
                   <b>{modelsStatus.engine}</b>
                   <span>
                     {modelsStatus.gpu.supported
-                      ? `GPU：${modelsStatus.gpu.providers.join(" / ")}`
-                      : modelsStatus.gpu.message}
+                      ? `GPU 加速：${modelsStatus.gpu.providers.join(" / ")}`
+                      : "CPU 模式（开箱即用，有 GPU 时自动加速）"}
                   </span>
                 </div>
                 <em>
@@ -336,32 +323,25 @@ export function DetailPanel(): React.JSX.Element {
                   </div>
                   {modelsStatus.packs.map((p) => {
                     const active = modelsStatus.active_pack === p.key;
-                    // Pro 增强版需 GPU：不支持 GPU 的电脑禁止下载/切换。
-                    const gpuBlocked =
-                      p.tier === "pro" && !modelsStatus.gpu.supported;
+                    // 两个模型包均可纯 CPU 运行（有 GPU 时自动加速），无 GPU 也可下载/启用。
                     const label = active
                       ? "✓ 使用中"
                       : packBusy === p.key
                         ? "处理中…"
-                        : gpuBlocked
-                          ? "需 GPU"
-                          : p.downloadable
-                            ? "下载并启用"
-                            : "选用";
+                        : p.downloadable
+                          ? "下载并启用"
+                          : "选用";
                     return (
                       <div
-                        className={`pack-row ${p.status} ${active ? "active" : ""} ${gpuBlocked ? "disabled" : ""}`}
+                        className={`pack-row ${p.status} ${active ? "active" : ""}`}
                         key={p.key}
                         role="button"
                         title={
-                          gpuBlocked
-                            ? modelsStatus.gpu.message ||
-                              "当前电脑不支持 GPU，无法下载/启用 Pro 增强版"
+                          p.tier === "pro" && !modelsStatus.gpu.supported
+                            ? "纯 CPU 即可运行（无 GPU，速度较慢；有 GPU 时自动加速）"
                             : undefined
                         }
-                        onClick={() =>
-                          gpuBlocked ? undefined : void selectPack(p.key)
-                        }
+                        onClick={() => void selectPack(p.key)}
                       >
                         <div className="pack-head">
                           <span className={`pack-badge ${p.tier}`}>
@@ -413,39 +393,34 @@ export function DetailPanel(): React.JSX.Element {
               )}
             </>
           )}
-
-          <div className="dsec">分类与相薄</div>
-          <div className="aireason">
-            {detail.category || "未识别主题"} · 相薄「{detail.album_name || "—"}
-            」{detail.favorite ? " · ♥ 已收藏" : ""}
-          </div>
-
-          <div className="dacts">
-            <button
-              className={`btn xs ${detail.status === "pick" ? "pri" : ""}`}
-              onClick={() => toggleStatus(detail.id, "pick")}
-              title={detail.status === "pick" ? "取消精选" : "标为精选"}
-            >
-              {detail.status === "pick" ? "取消精选" : "P 精选"}
-            </button>
-            <button
-              className={`btn xs ${detail.status === "maybe" ? "on" : ""}`}
-              onClick={() => toggleStatus(detail.id, "maybe")}
-              title={detail.status === "maybe" ? "取消待定" : "标为待定"}
-            >
-              {detail.status === "maybe" ? "取消待定" : "U 待定"}
-            </button>
-            <button
-              className={`btn xs rej ${detail.status === "reject" ? "onrej" : ""}`}
-              onClick={() => toggleStatus(detail.id, "reject")}
-              title={detail.status === "reject" ? "取消废片" : "标为废片"}
-            >
-              {detail.status === "reject" ? "取消废片" : "X 废片"}
-            </button>
-          </div>
         </>
         )}
       </div>
+      {detail && (
+        <div className="detail-actions">
+          <button
+            className={`detail-action pick ${detail.status === "pick" ? "on" : ""}`}
+            onClick={() => toggleStatus(detail.id, "pick")}
+            title="标记为精选；已精选时再次点击归为待定"
+          >
+            精选
+          </button>
+          <button
+            className={`detail-action maybe ${detail.status === "maybe" ? "on" : ""}`}
+            onClick={() => toggleStatus(detail.id, "maybe")}
+            title="标记为待定；已待定时再次点击归为淘汰"
+          >
+            待定
+          </button>
+          <button
+            className={`detail-action reject ${detail.status === "reject" ? "on" : ""}`}
+            onClick={() => toggleStatus(detail.id, "reject")}
+            title="标记为淘汰"
+          >
+            淘汰
+          </button>
+        </div>
+      )}
     </aside>
   );
 }

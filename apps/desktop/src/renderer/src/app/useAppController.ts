@@ -54,6 +54,7 @@ export function useAppController() {
   const [problemNavOpen, setProblemNavOpen] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
   const [sortBy, setSortBy] = useState<SortBy>("total");
+  const [gridColumns, setGridColumns] = useState(4);
   const [search, setSearch] = useState("");
   const [groups, setGroups] = useState<GroupDto[]>([]);
   const [cluster, setCluster] = useState<ClusterResultDto | null>(null);
@@ -385,6 +386,7 @@ export function useAppController() {
       setDetail(null);
       return;
     }
+    setDetailCollapsed(false);
     let alive = true;
     window.api
       .getPhotoDetail(selected)
@@ -447,7 +449,15 @@ export function useAppController() {
         detail?.id === id
           ? detail.status
           : photos.find((p) => p.id === id)?.status;
-      void applyStatus([id], current === status ? "none" : status);
+      const next =
+        current === status
+          ? status === "pick"
+            ? "maybe"
+            : status === "maybe"
+              ? "reject"
+              : "reject"
+          : status;
+      void applyStatus([id], next);
     },
     [applyStatus, detail, photos],
   );
@@ -1117,7 +1127,7 @@ export function useAppController() {
       if (seq !== loadSeqRef.current) return;
       setPhotos(res.photos);
       setCounts(countStatuses(res.photos));
-      setSelected(res.photos[0]?.id ?? null);
+      setSelected(null);
 
       if (
         typeof window.api.rebuildCategories === "function" &&
@@ -1543,6 +1553,8 @@ export function useAppController() {
     setFilter,
     sortBy,
     setSortBy,
+    gridColumns,
+    setGridColumns,
     search,
     setSearch,
     groups,

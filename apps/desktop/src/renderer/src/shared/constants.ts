@@ -130,7 +130,7 @@ export const STATUS_LABEL: Record<PhotoStatus, string> = {
   none: "未分类",
   pick: "精选",
   maybe: "待定",
-  reject: "废片",
+  reject: "淘汰",
 };
 
 export const railLogoUrl = new URL("../assets/Image2.png", import.meta.url)

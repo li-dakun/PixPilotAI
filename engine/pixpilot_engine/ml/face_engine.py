@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import warnings
 from pathlib import Path
@@ -72,6 +73,7 @@ class FaceEngine:
         self._ga = None  # Pro: genderage
         self.pro = False  # 选中 Pro 模型包时才跑性别年龄 / 识别
         self._error: str | None = None
+        self._provider_label = "CPU"
 
     def files_ready(self) -> bool:
         return (self.dir / DET_FILE).exists() and (self.dir / LAND_FILE).exists()
@@ -91,30 +93,84 @@ class FaceEngine:
             if self._loaded:
                 return self._det is not None and self._land is not None
             self._loaded = True
+            providers, ctx_id = self._select_providers()
             try:
-                from insightface.model_zoo import get_model
-
-                prov = ["CPUExecutionProvider"]  # 人脸模型走 CPU，稳定且足够快
-                self._det = get_model(str(self.dir / DET_FILE), providers=prov)
-                self._det.prepare(ctx_id=-1, input_size=(640, 640), det_thresh=0.45)
-                self._land = get_model(str(self.dir / LAND_FILE), providers=prov)
-                self._land.prepare(ctx_id=-1)
-                if self.rec_ready():
-                    self._rec = get_model(str(self.dir / REC_FILE), providers=prov)
-                    self._rec.prepare(ctx_id=-1)
-                if (self.dir / GA_FILE).exists():
-                    self._ga = get_model(str(self.dir / GA_FILE), providers=prov)
-                    self._ga.prepare(ctx_id=-1)
+                self._load_models(providers, ctx_id)
+            except Exception as e:
+                if ctx_id >= 0:  # GPU 执行器加载失败 → 回退纯 CPU（保持旧的稳定行为）
+                    print(f"[face] GPU 执行器加载失败，回退 CPU: {e}", flush=True)
+                    try:
+                        self._load_models(["CPUExecutionProvider"], -1)
+                    except Exception as e2:
+                        self._error = f"人脸引擎加载失败: {e2}"
+                        self._det = self._land = None
+                        print(f"[face] {self._error}", flush=True)
+                else:
+                    self._error = f"人脸引擎加载失败: {e}"
+                    self._det = self._land = None
+                    print(f"[face] {self._error}", flush=True)
+            if self._det is not None and self._land is not None:
                 print(
-                    f"[face] 已加载 InsightFace 检测+关键点"
+                    f"[face] 已加载 InsightFace 检测+关键点 · {self._provider_label}"
                     f"{' +识别' if self._rec else ''}{' +性别年龄' if self._ga else ''}",
                     flush=True,
                 )
-            except Exception as e:
-                self._error = f"人脸引擎加载失败: {e}"
-                self._det = self._land = None
-                print(f"[face] {self._error}", flush=True)
         return self._det is not None and self._land is not None
+
+    @staticmethod
+    def _select_providers() -> tuple[list[str], int]:
+        """选择人脸模型执行器。
+
+        CUDA / ROCm / DirectML 上 InsightFace 加速稳定可靠，自动启用（ctx_id>=0）；
+        CoreML 对 InsightFace 兼容性不稳，默认仍走 CPU（与历史一致），
+        可用环境变量 PIXPILOT_FACE_COREML=1 显式尝试（失败会自动回退 CPU）。"""
+        try:
+            import onnxruntime as ort
+
+            avail = set(ort.get_available_providers())
+        except Exception:
+            return ["CPUExecutionProvider"], -1
+        gpu = [
+            p
+            for p in ("CUDAExecutionProvider", "ROCMExecutionProvider", "DmlExecutionProvider")
+            if p in avail
+        ]
+        if os.environ.get("PIXPILOT_FACE_COREML") == "1" and "CoreMLExecutionProvider" in avail:
+            gpu.insert(0, "CoreMLExecutionProvider")
+        if gpu:
+            return gpu + ["CPUExecutionProvider"], 0
+        return ["CPUExecutionProvider"], -1
+
+    def _load_models(self, providers: list[str], ctx_id: int) -> None:
+        """按给定执行器加载全部 InsightFace 子模型；任一失败则整体抛出，由调用方决定回退。"""
+        from insightface.model_zoo import get_model
+
+        det = get_model(str(self.dir / DET_FILE), providers=providers)
+        det.prepare(ctx_id=ctx_id, input_size=(640, 640), det_thresh=0.45)
+        land = get_model(str(self.dir / LAND_FILE), providers=providers)
+        land.prepare(ctx_id=ctx_id)
+        rec = ga = None
+        if self.rec_ready():
+            rec = get_model(str(self.dir / REC_FILE), providers=providers)
+            rec.prepare(ctx_id=ctx_id)
+        if (self.dir / GA_FILE).exists():
+            ga = get_model(str(self.dir / GA_FILE), providers=providers)
+            ga.prepare(ctx_id=ctx_id)
+        # 仅在全部子模型就绪后才落定，避免半加载状态
+        self._det, self._land, self._rec, self._ga = det, land, rec, ga
+        sess = getattr(det, "session", None)
+        active = list(sess.get_providers()) if sess is not None else providers
+        self._provider_label = (
+            "CUDA"
+            if any("CUDA" in p for p in active)
+            else "ROCm"
+            if any("ROCM" in p for p in active)
+            else "DirectML"
+            if any("Dml" in p for p in active)
+            else "CoreML (Apple GPU)"
+            if any("CoreML" in p for p in active)
+            else "CPU"
+        )
 
     @staticmethod
     def _to_bgr(pil_img) -> np.ndarray:

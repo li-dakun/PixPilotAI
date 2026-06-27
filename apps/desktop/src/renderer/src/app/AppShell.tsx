@@ -1,36 +1,6 @@
 // 应用外壳：渲染整体布局与各视图（消费 AppStore）。后续把视图切到 features/。
 import EditorView from "./EditorView";
-import type { SortBy } from "../shared/viewTypes";
-import {
-  RETOUCH_RECIPES,
-  RETOUCH_CONTROLS,
-  CATEGORY_COLOR,
-  STATUS_LABEL,
-  railLogoUrl,
-} from "../shared/constants";
-import {
-  fmtShot,
-  fmtSpan,
-  basename,
-  fmtDate,
-  fmtTimeRange,
-  imageUrl,
-} from "../shared/format";
-import { aiSummary } from "../shared/photo";
-import { ScoreLayer } from "../shared/components/ScoreLayer";
-import { NavItem } from "../shared/components/NavItem";
-import { AlbumNavItem } from "../shared/components/AlbumNavItem";
-import {
-  AlbumIcon,
-  SelectionIcon,
-  OverviewNavIcon,
-  CategoryNavIcon,
-  ProblemNavIcon,
-  DownBoldIcon,
-  UpBoldIcon,
-} from "../shared/components/icons";
 import { PhotoCard } from "../features/library/PhotoCard";
-import { RetouchSideItem } from "../features/retouch/RetouchSideItem";
 import { useAppStore } from "./store";
 import { DetailPanel } from "../features/review/DetailPanel";
 import { Banners } from "../features/shell/Banners";
@@ -47,19 +17,15 @@ import { PresetsView } from "../features/presets/PresetsView";
 
 export function AppShell(): React.JSX.Element {
   const {
-    info,
     photos,
     job,
     dragging,
     setDragging,
     view,
     setView,
-    groups,
-    timeline,
     compareIds,
     selected,
     setSelected,
-    detail,
     modelsStatus,
     deepModelBusy,
     deepConfigOpen,
@@ -71,7 +37,6 @@ export function AppShell(): React.JSX.Element {
     analysisProgress,
     addToCompare,
     deletePhotos,
-    toggleDeepModels,
     deepWeightTotal,
     updateDeepWeight,
     confirmDeepConfig,
@@ -79,22 +44,42 @@ export function AppShell(): React.JSX.Element {
     pick,
     search,
     setSearch,
+    gridColumns,
     filteredPhotos,
     openPreview,
     ready,
     port,
     pct,
     scanning,
-    scanned,
     aiAnalyzing,
-    total,
     previewPhoto,
     hasProject,
   } = useAppStore();
+  const detailVisible = selected != null;
+  const progressOverlayVisible = scanning || aiAnalyzing;
+  const progressPercent = scanning ? pct : (analysisProgress?.percent ?? 0);
+  const progressLabel = scanning
+    ? job?.phase === "analyzing"
+      ? "AI 分析中"
+      : "导入图片中"
+    : analysisProgress?.label || "处理中";
+  const progressDetail = scanning
+    ? job?.phase === "analyzing"
+      ? `${job?.analyzed ?? 0} / ${job?.total || job?.total_found || 0}`
+      : `${job?.indexed ?? job?.done ?? 0} / ${job?.total_found || job?.total || 0}`
+    : `${analysisProgress?.percent ?? 0}%`;
 
   return (
     <div
-      className={`shell ${view === "editor" ? "editor-mode" : view === "presets" ? "presets-mode" : "detail-open"}`}
+      className={`shell ${
+        view === "editor"
+          ? "editor-mode"
+          : view === "presets"
+            ? "presets-mode"
+            : detailVisible
+              ? "detail-open"
+              : "detail-closed"
+      }`}
       onDragOver={(e) => {
         e.preventDefault();
         setDragging(true);
@@ -121,10 +106,11 @@ export function AppShell(): React.JSX.Element {
         ) : view === "presets" ? (
           <PresetsView photos={photos} initialId={selected} port={port} />
         ) : (
-          <>
-            {/* 中部内容 */}
-            <main className="center">
+          <section className="content-area">
+            <div className="content-top">
               <Toolbar />
+            </div>
+            <main className="center">
               <Banners />
               <div className="scroll">
                 {!ready ? (
@@ -150,7 +136,12 @@ export function AppShell(): React.JSX.Element {
                     </p>
                   </div>
                 ) : (
-                  <div className="grid">
+                  <div
+                    className="grid"
+                    style={{
+                      gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
+                    }}
+                  >
                     {filteredPhotos.map((p) => (
                       <PhotoCard
                         key={p.id}
@@ -168,82 +159,32 @@ export function AppShell(): React.JSX.Element {
                 )}
               </div>
 
-              <div className="kbd-row">
-                快捷键：<kbd>P</kbd> 精选 · <kbd>X</kbd> 废片 · <kbd>U</kbd>{" "}
-                待定 · <kbd>←</kbd>
-                <kbd>→</kbd> 切换照片 · 双击图片放大
-              </div>
               {showWeightModal && <WeightModal />}
 
               {previewPhoto && <PreviewOverlay />}
             </main>
 
             {/* 右详情 */}
-            <DetailPanel />
-          </>
+            {detailVisible && <DetailPanel />}
+          </section>
         )}
       </div>
 
-      <footer className="statusbar">
-        <span className="stext">
-          {scanning
-            ? job?.phase === "analyzing"
-              ? `AI 分析中 ${job?.analyzed ?? 0} / ${job?.total ? Math.floor(job.total / 2) : 0}`
-              : `快速导入中 ${job?.indexed ?? job?.done} / ${job?.total ? Math.floor(job.total / 2) : 0}`
-            : aiAnalyzing
-              ? `${analysisProgress?.label} ${analysisProgress?.percent}%`
-              : scanned
-                ? `就绪 · 共 ${total} 张`
-                : ""}
-        </span>
-        <div className="ptrack">
-          <div
-            className="pfill"
-            style={{
-              width: `${scanning ? pct : (analysisProgress?.percent ?? 100)}%`,
-            }}
-          />
+      {progressOverlayVisible && (
+        <div className="work-overlay">
+          <div className="work-panel">
+            <div className="work-spinner" />
+            <div className="work-copy">
+              <b>{progressLabel}</b>
+              <span>{progressDetail}</span>
+            </div>
+            <div className="work-track">
+              <i style={{ width: `${Math.max(0, Math.min(100, progressPercent))}%` }} />
+            </div>
+            <em>{progressPercent}%</em>
+          </div>
         </div>
-        <span className="pct">
-          {scanning
-            ? `${pct}%`
-            : aiAnalyzing
-              ? `${analysisProgress?.percent}%`
-              : ""}
-        </span>
-        <span className="grow" />
-        <span
-          className={`gpu-chip ${modelsStatus?.gpu?.supported ? "on" : "off"}`}
-          title={
-            modelsStatus?.gpu?.supported
-              ? `GPU 模式：${modelsStatus.gpu.providers.join(" / ")}`
-              : modelsStatus?.gpu?.notes?.join("；") ||
-                "未检测到可用 GPU 深度模型模式"
-          }
-        >
-          {modelsStatus?.gpu?.supported ? "GPU 可用" : "GPU 不支持"}
-        </span>
-        <button
-          className={`deep-toggle ${modelsStatus?.deep_enabled ? "on" : ""}`}
-          onClick={() => void toggleDeepModels()}
-          disabled={deepModelBusy}
-          title={
-            modelsStatus?.deep_enabled
-              ? "关闭深度模型增强"
-              : "开启深度模型增强，会先检测 GPU 推理模式"
-          }
-        >
-          {deepModelBusy
-            ? "检测中…"
-            : modelsStatus?.deep_enabled
-              ? "深度模型已开"
-              : "开启深度模型"}
-        </button>
-        <span className="mode">
-          {modelsStatus?.deep_enabled ? "混合模型模式" : "CPU 纯算法"}
-          {info?.caps.rawpy ? " · RAW 已启用" : ""}
-        </span>
-      </footer>
+      )}
 
       {deepConfigOpen && (
         <div className="deep-modal" onClick={() => setDeepConfigOpen(false)}>

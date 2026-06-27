@@ -40,7 +40,6 @@ export function NavSidebar(): React.JSX.Element {
     setFilter,
     search,
     setSearch,
-    cluster,
     counts,
     setRetouchResultUrl,
     retouchFilter,
@@ -51,7 +50,6 @@ export function NavSidebar(): React.JSX.Element {
     runModuleAnalysis,
     loadAlbum,
     deleteAlbum,
-    openGroups,
     pick,
     filteredPhotos,
     filteredAlbums,
@@ -87,8 +85,6 @@ export function NavSidebar(): React.JSX.Element {
             setFilter("all");
             if (!root && filteredAlbums[0]) {
               void loadAlbum(filteredAlbums[0]);
-            } else if (selected == null && projectPhotos[0]) {
-              setSelected(projectPhotos[0].id);
             }
           }}
         >
@@ -104,9 +100,6 @@ export function NavSidebar(): React.JSX.Element {
             if (hasProject) {
               setView("all");
               setFilter("all");
-              if (selected == null && (filteredPhotos[0] ?? projectPhotos[0])) {
-                setSelected((filteredPhotos[0] ?? projectPhotos[0]).id);
-              }
             }
           }}
         >
@@ -486,19 +479,6 @@ export function NavSidebar(): React.JSX.Element {
                       )}
                     </>
                   )}
-                  <NavItem
-                    color="#6ec0b0"
-                    label="相似重复"
-                    count={cluster?.groups}
-                    active={view === "groups"}
-                    analyzing={reanalyzingKey === "groups"}
-                    onAnalyze={
-                      hasProject
-                        ? () => void runModuleAnalysis("groups", true)
-                        : undefined
-                    }
-                    onClick={openGroups}
-                  />
                 </>
               )}
               <div className="nav-spacer" />

@@ -95,7 +95,7 @@ export function Banners(): React.JSX.Element {
           }}
         >
           <span>
-            本批自动检出疑似废片 {rejectStats.total} 张：模糊 {rejectStats.blur}{" "}
+            本批自动检出疑似淘汰 {rejectStats.total} 张：模糊 {rejectStats.blur}{" "}
             · 曝光问题 {rejectStats.expo}（仅标记，不会删除）
           </span>
           <button
@@ -106,7 +106,7 @@ export function Banners(): React.JSX.Element {
               setFilter("reject");
             }}
           >
-            查看废片 →
+            查看淘汰 →
           </button>
           <button
             className="bclose"

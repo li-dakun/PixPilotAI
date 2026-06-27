@@ -797,9 +797,8 @@ def _narrative_score(mode: str, composition: dict, aesthetic: dict, technical: d
 
 
 # ---------------- 主入口 ----------------
-def compute_scores(
-    img: Image.Image, exif_info: dict, category: str | None, registry=None, embedding=None
-) -> dict:
+def score_arrays(img: Image.Image):
+    """评分用的工作数组：(rgb, gray, hsv)。长边压到 WORK，平衡精度与速度。"""
     im = img.convert("RGB")
     if max(im.size) > WORK:
         im = im.copy()
@@ -807,7 +806,11 @@ def compute_scores(
     rgb = np.asarray(im, dtype=np.float32)
     gray = rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     hsv = np.asarray(im.convert("HSV"), dtype=np.float32)
+    return rgb, gray, hsv
 
+
+def compute_technical(rgb: np.ndarray, gray: np.ndarray, hsv: np.ndarray) -> dict:
+    """技术质量多指标算法（清晰/曝光/色彩/白平衡/噪点/动态范围）→ 含 score 的 dict。"""
     technical = {
         "sharpness": round(_sharpness(gray), 1),
         "exposure": round(_exposure(gray), 1),
@@ -817,7 +820,11 @@ def compute_scores(
         "dynamic_range": round(_dynamic_range(gray), 1),
     }
     technical["score"] = round(sum(technical[k] * w for k, w in scoring_config.tech_weights().items()), 1)
+    return technical
 
+
+def compute_composition(gray: np.ndarray):
+    """构图显著性多指标算法（主体/平衡/引导线/留白/层次）→ (含 score 的 dict, saliency 图)。"""
     sal = _saliency(gray)
     composition = {
         "subject": round(_subject(sal), 1),
@@ -827,6 +834,28 @@ def compute_scores(
         "layers": round(_layers(gray), 1),
     }
     composition["score"] = round(sum(composition[k] * w for k, w in scoring_config.comp_weights().items()), 1)
+    return composition, sal
+
+
+def technical_for_image(img: Image.Image) -> dict:
+    """独立入口：给定 PIL 图直接算技术分（供模型适配器在无上下文时调用）。"""
+    rgb, gray, hsv = score_arrays(img)
+    return compute_technical(rgb, gray, hsv)
+
+
+def composition_for_image(img: Image.Image) -> dict:
+    """独立入口：给定 PIL 图直接算构图分（供模型适配器在无上下文时调用）。"""
+    _, gray, _ = score_arrays(img)
+    return compute_composition(gray)[0]
+
+
+def compute_scores(
+    img: Image.Image, exif_info: dict, category: str | None, registry=None, embedding=None
+) -> dict:
+    rgb, gray, hsv = score_arrays(img)
+
+    technical = compute_technical(rgb, gray, hsv)
+    composition, sal = compute_composition(gray)
 
     mood_score, mood_tag = _mood(rgb, gray)
     aesthetic = {
@@ -943,16 +972,26 @@ def _apply_deep_models(result: dict, img, category, registry, embedding, penalty
         emb = embedding if embedding is not None else clip.embed_image(img)
     if emb is None:
         result["engine"] = "深度模型（CLIP 权重缺失，回退纯算法）"
-        result["deep_models"] = _deep_cards(
-            registry, result, scene_conf=None, aes_score=None, clip_ready=False
-        )
+        models = registry.infer_models(img, {"technical": result["technical"], "composition": result["composition"]})
+        result["deep_models"] = _deep_cards(registry, result, models, aes_source=None, obj_info=None)
         return
 
-    aes = round(float(clip.aesthetic(emb)), 1)
+    mode = CATEGORY_MODE.get(category or "", "street")
+    # 评分流水线实际调用 8 个深度推理适配器：先备好复用上下文（emb / 已算技术/构图分），
+    # 审美与语义直接取适配器输出（审美适配器在放入 LAION 回归头时即用真实 MLP，否则 CLIP 零样本）。
+    deep_ctx = {
+        "emb": emb,
+        "category": category,
+        "mode": mode,
+        "technical": result["technical"],
+        "composition": result["composition"],
+    }
+    aes_out = registry.get("aesthetic").infer(img, deep_ctx)
+    aes = aes_out["score"] if aes_out else round(float(clip.aesthetic(emb)), 1)
+    sem_out = registry.get("semantic").infer(img, deep_ctx)
+    scene_conf = sem_out["confidence"] if sem_out else clip.classify(None, emb)["confidence"]
     spec = clip.specialized(category, emb)
     spec = round(float(spec), 1) if spec is not None else None
-    scene_conf = clip.classify(None, emb)["confidence"]
-    mode = CATEGORY_MODE.get(category or "", "street")
 
     # 审美维度改用 CLIP 真实评估
     result["aesthetic"]["score"] = aes
@@ -974,6 +1013,9 @@ def _apply_deep_models(result: dict, img, category, registry, embedding, penalty
     # 目标检测（Pro 包）：主体识别 + 背景杂乱 + 非人物主体过小
     obj_info, obj_problems = _apply_objects(result, img, registry)
     extra_problems = list(face_problems) + list(obj_problems)
+    # 把人脸结果回填上下文，供 moment 适配器修正瞬间分 + 人脸卡片复用（避免二次检测）
+    deep_ctx["face_info"] = face_info
+    deep_ctx["face_count"] = int((face_info or {}).get("face_count", 0))
 
     gw = result["weights"]
     spec_val = result["specialized"].get("score")
@@ -1024,14 +1066,10 @@ def _apply_deep_models(result: dict, img, category, registry, embedding, penalty
         result["face"] = face_info
     if obj_info is not None:
         result["objects"] = obj_info
+    # 评分流水线一次性跑全部 8 个深度适配器（复用 deep_ctx 已算好的中间结果），用其输出生成深度模型卡片
+    models = registry.infer_models(img, deep_ctx)
     result["deep_models"] = _deep_cards(
-        registry,
-        result,
-        scene_conf=scene_conf,
-        aes_score=aes,
-        clip_ready=True,
-        face_info=face_info,
-        obj_info=obj_info,
+        registry, result, models, aes_source=(aes_out or {}).get("source"), obj_info=obj_info
     )
     if isinstance(result.get("pipeline"), dict):
         result["pipeline"]["aesthetic_score"] = aes
@@ -1136,59 +1174,59 @@ def _apply_objects(result: dict, img, registry):
     return info, probs
 
 
-def _deep_cards(
-    registry, result: dict, scene_conf, aes_score, clip_ready: bool, face_info=None, obj_info=None
-) -> list:
-    """诚实的深度模型卡片：实际推理的维度标 score，未下载权重的标 missing。"""
+def _deep_cards(registry, result: dict, models: dict, aes_source=None, obj_info=None) -> list:
+    """诚实的深度模型卡片：直接由 8 个适配器的真实推理输出（registry.infer_models）生成。
+
+    每张卡片标注文档原版模型(doc_model) + 本地实际实现(impl)；适配器返回分数即 score，
+    引擎未就绪则 missing。审美卡片按是否启用了 LAION 回归头动态标注来源。"""
     scene = (result.get("pipeline") or {}).get("scene_category") or "—"
-    # 实际推理的维度：覆盖 doc_model 显示，诚实标注（审美用 CLIP 零样本，非 LAION 头）
-    real = {
-        "semantic": ("CLIP ViT-B/32", scene_conf, f"真实推理 · 场景识别（{scene}）"),
-        "aesthetic": ("CLIP 审美（零样本）", aes_score, "真实推理 · CLIP 零样本审美评估"),
-        "technical": (
-            "多指标质量算法",
-            result["technical"]["score"],
-            "真实算法 · 清晰/曝光/噪点/动态范围/色彩/白平衡",
-        ),
-        "composition": (
-            "显著性多指标算法",
-            result["composition"]["score"],
-            "真实算法 · 主体/平衡/引导线/留白/层次",
-        ),
+    msgs = {
+        "technical": "真实算法 · 清晰/曝光/噪点/动态范围/色彩/白平衡",
+        "composition": "真实算法 · 主体/平衡/引导线/留白/层次",
+        "semantic": f"真实推理 · 场景识别（{scene}）",
+        "aesthetic": "真实推理 · " + (aes_source or "CLIP 审美评估"),
+        "emotion": "真实推理 · CLIP 零样本情绪/表情评估",
+        "narrative": "真实推理 · CLIP 零样本故事性/情境评估",
+        "moment": "真实推理 · CLIP 零样本决定性瞬间评估",
     }
-    # 情绪 / 叙事 / 决定性瞬间：CLIP 零样本真实评分（bank 含锚点时）
-    for name, label, msg in (
-        ("emotion", "CLIP 情绪（零样本）", "真实推理 · CLIP 零样本情绪/表情评估"),
-        ("narrative", "CLIP 叙事（零样本）", "真实推理 · CLIP 零样本故事性/情境评估"),
-        ("moment", "CLIP 瞬间（零样本）", "真实推理 · CLIP 零样本决定性瞬间评估"),
-    ):
-        sc = (result.get(name) or {}).get("score")
-        if sc is not None:
-            real[name] = (label, sc, msg)
-    if face_info and face_info.get("face_count", 0) > 0:
-        fmsg = f"真实推理 · 检测 {face_info['face_count']} 张人脸" + (
-            "，有闭眼/眯眼" if face_info.get("any_closed") else "，睁眼正常"
-        )
-        real["face"] = ("InsightFace SCRFD+106点", result["specialized"].get("score"), fmsg)
-    proxy_note = {}
     cards = []
     for m in registry.status():
         name = m.get("name")
+        out = models.get(name)
         card = {
             "name": name,
             "doc_model": m.get("doc_model"),
+            "impl": m.get("impl"),
             "target": m.get("target"),
             "weight_percent": m.get("weight_percent", 0),
         }
-        if clip_ready and name in real and real[name][1] is not None:
-            dm, sc, msg = real[name]
-            card.update({"doc_model": dm, "status": "score", "score": round(float(sc), 1), "message": msg})
+        score = out.get("score") if isinstance(out, dict) else None
+        if score is not None:
+            if name == "face":
+                fc = int(out.get("face_count", 0))
+                msg = f"真实推理 · 检测 {fc} 张人脸" + (
+                    "，有闭眼/眯眼" if out.get("any_closed") else "，睁眼正常"
+                )
+                # 人脸卡片展示融合到专项层后的分（与综合分一致）
+                spec_score = (result.get("specialized") or {}).get("score")
+                if spec_score is not None:
+                    score = spec_score
+            else:
+                msg = msgs.get(name) or (out.get("source") if isinstance(out, dict) else None) or m.get("impl")
+            card.update(
+                {
+                    "status": "score",
+                    "score": round(float(score), 1),
+                    "source": out.get("source") or m.get("impl"),
+                    "message": msg,
+                }
+            )
         else:
             card.update(
                 {
                     "status": "missing",
                     "score": None,
-                    "message": proxy_note.get(name, "权重未接入（待部署）"),
+                    "message": "对应引擎未就绪（下载 Pro / 放入权重后启用）",
                 }
             )
         cards.append(card)

@@ -1,5 +1,6 @@
 // CompareView（compare 切片）。从 AppShell 抽出，消费 AppStore。
 
+import { STATUS_LABEL } from "../../shared/constants";
 import { useAppStore } from "../../app/store";
 
 export function CompareView(): React.JSX.Element {
@@ -200,12 +201,13 @@ export function CompareView(): React.JSX.Element {
                   alt={p.filename}
                 />
                 <div className="ptags">
-                  {p.status === "pick" && <span className="ptag pick">精选</span>}
+                  {p.status !== "none" && (
+                    <span className={`ptag ${p.status}`}>
+                      {STATUS_LABEL[p.status]}
+                    </span>
+                  )}
                   {Boolean(p.favorite) && (
                     <span className="ptag fav">已收藏</span>
-                  )}
-                  {p.status === "reject" && (
-                    <span className="ptag reject">淘汰</span>
                   )}
                 </div>
                 {p.total != null && (
@@ -232,47 +234,8 @@ export function CompareView(): React.JSX.Element {
                 <div className="cmprow">
                   <span className="cname">{p.filename}</span>
                   {p.total != null && (
-                    <span className="score">综合 {Math.round(p.total)}</span>
+                    <span className="score">{Math.round(p.total)}</span>
                   )}
-                </div>
-                <div className="minibars">
-                  {[
-                    ["清", p.sharpness],
-                    ["曝", p.exposure],
-                  ].map(([label, value]) => (
-                    <div className="mb" key={label as string}>
-                      <span className="l">{label}</span>
-                      <i className="mbt">
-                        <i
-                          className="mbf"
-                          style={{
-                            width: `${Math.max(0, Math.min(100, Number(value ?? 0)))}%`,
-                          }}
-                        />
-                      </i>
-                      <b>{Math.round(Number(value ?? 0))}</b>
-                    </div>
-                  ))}
-                </div>
-                <div className="cmpbtns">
-                  <button
-                    className={`btn xs ${p.status === "pick" ? "pri" : ""}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleStatus(p.id, "pick");
-                    }}
-                  >
-                    {p.status === "pick" ? "取消留用" : "留用"}
-                  </button>
-                  <button
-                    className={`btn xs rej ${p.status === "reject" ? "onrej" : ""}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleStatus(p.id, "reject");
-                    }}
-                  >
-                    {p.status === "reject" ? "取消淘汰" : "淘汰"}
-                  </button>
                 </div>
               </div>
             </div>

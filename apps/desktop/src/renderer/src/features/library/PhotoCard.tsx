@@ -1,5 +1,6 @@
 // 照片网格单元（library 切片）。从 App.tsx 的网格 .map 抽出，纯展示 + 回调 props。
 import type { PhotoDto } from "@pixpilot/contracts";
+import { STATUS_LABEL } from "../../shared/constants";
 
 export function PhotoCard({
   photo: p,
@@ -43,9 +44,10 @@ export function PhotoCard({
           <div className="nothumb">{p.ext.toUpperCase()}</div>
         )}
         <div className="ptags">
-          {p.status === "pick" && <span className="ptag pick">精选</span>}
+          {p.status !== "none" && (
+            <span className={`ptag ${p.status}`}>{STATUS_LABEL[p.status]}</span>
+          )}
           {Boolean(p.favorite) && <span className="ptag fav">已收藏</span>}
-          {p.status === "reject" && <span className="ptag reject">淘汰</span>}
         </div>
         {p.total != null && (
           <span className="sbadge">{Math.round(p.total)}</span>

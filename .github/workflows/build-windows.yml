@@ -1,0 +1,61 @@
+name: Build Windows EXE
+
+# 在 Windows runner 上打包：PyInstaller 冻结引擎为 .exe → electron-builder 出 NSIS 安装包。
+# 手动触发（Actions 页点 Run），或推 v* 标签自动触发。产物在本次运行的 Artifacts 里下载。
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Setup Python (stable 3.12)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install JS dependencies
+        run: npm install
+
+      - name: Create engine venv + install Python deps
+        shell: pwsh
+        run: |
+          python -m venv engine\.venv
+          engine\.venv\Scripts\python -m pip install --upgrade pip
+          # mlx 带平台标记，Windows 上自动跳过；constraints 锁 NumPy 1.x ABI
+          engine\.venv\Scripts\python -m pip install --constraint engine\constraints.txt -r engine\requirements.txt
+
+      - name: Freeze engine to pixpilot-engine.exe (PyInstaller)
+        shell: pwsh
+        run: .\scripts\build-engine.ps1
+
+      - name: Build renderer/main + NSIS installer
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          # 无签名证书 → 产出未签名安装包（artifact 验证用）；正式分发再配 win.sign
+          CSC_LINK: ""
+          CSC_KEY_PASSWORD: ""
+        run: |
+          npx electron-vite build
+          npx electron-builder --win nsis --publish never
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PixPilotAI-Windows-Setup
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.blockmap
+          if-no-files-found: error

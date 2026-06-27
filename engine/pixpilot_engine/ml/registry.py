@@ -46,10 +46,9 @@ _CLIP_TOK = "https://huggingface.co/Qdrant/clip-ViT-B-32-text/resolve/main/token
 _YOLO = "https://huggingface.co/onnx-community/yolov10n/resolve/main/onnx/model.onnx"
 _HF_MIRROR = os.environ.get("PHOTOMIND_HF_MIRROR", "https://hf-mirror.com").rstrip("/")
 
-# 分层依据：按运行时是否能用 GPU 执行器划分。
-# - 基础版（basic）：全部强制走 CPU 的 InsightFace 模型（检测 / 闭眼 / 识别 / 性别年龄），
-#   纯 CPU 运行、无需 GPU，开箱即用。
-# - Pro 增强版（pro）：能走 CoreML / CUDA 等 GPU 执行器的模型（CLIP、YOLOv10），需 GPU 才下载/启用。
+# 分层依据：按模型体量 / 能力划分，两个包都纯 CPU 即可运行（有 GPU 时自动走 CoreML/CUDA 加速）。
+# - 基础版（basic）：轻量 InsightFace 模型（检测 / 闭眼 / 识别 / 性别年龄），开箱即用。
+# - Pro 增强版（pro）：较重的 CLIP / YOLOv10（场景/美学/多模态评分 + 目标检测）；CPU 可跑、GPU 更快。
 MODEL_PACKS = {
     "basic": {
         "name": "基础版",
@@ -93,7 +92,7 @@ MODEL_PACKS = {
     "pro": {
         "name": "Pro 增强版",
         "tier": "pro",
-        "desc": "需 GPU（CoreML / CUDA）：CLIP 场景/美学/多模态深度评分 + YOLOv10 目标检测 / 背景杂乱检测",
+        "desc": "CPU 即可运行（GPU 自动加速）：CLIP 场景/美学/多模态深度评分 + YOLOv10 目标检测 / 背景杂乱检测",
         "capabilities": [
             "场景识别",
             "多模态识别",
@@ -163,21 +162,21 @@ CAPABILITIES = [
         "label": "情绪识别",
         "model": "CLIP 零样本情绪锚点",
         "pack": "pro",
-        "note": "开启深度模型后接入综合分：CLIP 对情绪/表情丰沛度的零样本评估（CLIP 走 GPU，属 Pro 增强版）",
+        "note": "开启深度模型后接入综合分：CLIP 对情绪/表情丰沛度的零样本评估（CLIP 属 Pro 增强版，CPU 可跑、GPU 自动加速）",
     },
     {
         "key": "narrative",
         "label": "叙事评分",
         "model": "CLIP 零样本叙事锚点",
         "pack": "pro",
-        "note": "开启深度模型后接入综合分：CLIP 对故事性/情境的零样本评分（CLIP 走 GPU，属 Pro 增强版）",
+        "note": "开启深度模型后接入综合分：CLIP 对故事性/情境的零样本评分（CLIP 属 Pro 增强版，CPU 可跑、GPU 自动加速）",
     },
     {
         "key": "moment",
         "label": "决定性瞬间",
         "model": "CLIP 零样本瞬间锚点 + 人脸睁闭眼",
         "pack": "pro",
-        "note": "开启深度模型后接入综合分：CLIP 对峰值动作/表情的零样本评分，并按人脸睁闭眼修正（CLIP 走 GPU，属 Pro 增强版）",
+        "note": "开启深度模型后接入综合分：CLIP 对峰值动作/表情的零样本评分，并按人脸睁闭眼修正（CLIP 属 Pro 增强版，CPU 可跑、GPU 自动加速）",
     },
 ]
 
@@ -364,66 +363,65 @@ def create_onnx_session(path: Path):
 
 
 class ModelAdapter:
-    """模型适配器基类。子类只需实现 _load / _infer 并声明元数据。"""
+    """模型适配器基类：统一封装「8 个深度推理槽位」的真实推理。
+
+    每个适配器把文档里的重模型映射到本地真正可跑的等价实现（CLIP 零样本 / InsightFace /
+    多指标算法 / LAION 美学头），对外提供一致的 `infer(img, context)` 接口，
+    并被评分流水线（scoring._apply_deep_models）实际调用与消费。
+    `context` 可携带已算好的中间结果（emb / category / technical / composition / face_info），
+    适配器优先复用，避免重复计算。"""
 
     name = "base"
-    doc_model = ""  # 文档中的模型名
+    doc_model = ""  # 文档中的原版重模型名
+    impl = ""  # 本地实际运行的等价实现
     target = ""  # 对应评分维度 / 能力
-    weights_file = ""  # 期望的权重文件（相对 models 目录）
-    runtime = ""  # 运行依赖（onnxruntime / torch / ...）
-    note = ""  # 获取与启用说明
+    runtime = ""  # 运行依赖
+    note = ""  # 说明
 
-    def __init__(self, models_dir: Path):
-        self.models_dir = models_dir
-        self._loaded = False
-        self._model = None
+    def __init__(self, models_dir: Path, registry: "ModelRegistry" = None):
+        self.models_dir = Path(models_dir)
+        self.registry = registry
         self._error: str | None = None
 
-    def weights_path(self) -> Path:
-        return self.models_dir / self.weights_file
-
+    # ---- 可用性：默认按对应引擎是否就绪，由子类覆盖 ----
     def available(self) -> bool:
-        """权重文件就位即视为可接入（实际加载在首次推理时惰性进行）。"""
-        return bool(self.weights_file) and self.weights_path().exists()
+        return False
 
-    def ensure_loaded(self) -> bool:
-        if self._loaded:
-            return self._model is not None
-        self._loaded = True
+    def loaded(self) -> bool:
+        return self.available()
+
+    def _embedding(self, img, context: dict):
+        """取 CLIP image embedding：优先复用 context["emb"]，否则现算。"""
+        emb = context.get("emb") if context else None
+        if emb is not None:
+            return emb
+        clip = getattr(self.registry, "clip", None)
+        if clip is not None and clip.available() and img is not None:
+            return clip.embed_image(img)
+        return None
+
+    def infer(self, img, context: dict | None = None) -> dict | None:
+        """真实推理；引擎未就绪或失败时返回 None（调用方降级，不伪造结果）。"""
         if not self.available():
-            return False
-        try:
-            self._model = self._load()
-            return True
-        except Exception as e:  # 依赖缺失 / 权重损坏 → 降级
-            self._error = f"加载失败: {e}"
-            return False
-
-    def infer(self, img, context: dict) -> dict | None:
-        if not self.ensure_loaded():
             return None
         try:
-            return self._infer(img, context)
-        except Exception as e:
+            return self._infer(img, context or {})
+        except Exception as e:  # noqa: BLE001
             self._error = f"推理失败: {e}"
             return None
 
-    # ---- 子类实现 ----
-    def _load(self):
-        raise NotImplementedError
-
-    def _infer(self, img, context: dict) -> dict:
+    def _infer(self, img, context: dict) -> dict | None:
         raise NotImplementedError
 
     def status(self) -> dict:
         return {
             "name": self.name,
             "doc_model": self.doc_model,
+            "impl": self.impl,
             "target": self.target,
             "runtime": self.runtime,
-            "weights_file": self.weights_file,
             "available": self.available(),
-            "loaded": self._model is not None,
+            "loaded": self.loaded(),
             "error": self._error,
             "note": self.note,
         }
@@ -432,124 +430,208 @@ class ModelAdapter:
 class TechnicalModel(ModelAdapter):
     name = "technical"
     doc_model = "MUSIQ"
-    target = "技术质量（清晰/噪点/曝光/压缩损伤）"
-    weights_file = "musiq/musiq.onnx"
-    runtime = "onnxruntime"
-    note = "Google MUSIQ，多尺度图像质量评估。放入 ONNX 权重后替换技术质量纯算法分。"
+    impl = "多指标质量算法"
+    target = "技术质量（清晰/噪点/曝光/动态范围/色彩/白平衡）"
+    runtime = "numpy"
+    note = "MUSIQ 官方无 ONNX；以多指标真实算法等价评估技术质量（清晰/曝光/噪点/动态范围/色彩/白平衡）。"
 
-    def _load(self):
-        return create_onnx_session(self.weights_path())
+    def available(self) -> bool:
+        return True  # 纯算法，始终可用
 
     def _infer(self, img, context):
-        # 放入权重后实现：预处理 → session.run → 归一化到 0~100 → {"score": ...}
-        raise NotImplementedError("MUSIQ 推理待实现（放入权重后）")
+        tech = context.get("technical") if context else None
+        if tech is None:
+            from ..domain.scoring import technical_for_image
+
+            tech = technical_for_image(img)
+        return {"score": float(tech["score"]), "detail": tech, "source": self.impl}
 
 
 class AestheticModel(ModelAdapter):
     name = "aesthetic"
     doc_model = "LAION Aesthetic Predictor"
+    impl = "LAION 美学回归头 / CLIP 零样本审美"
     target = "审美质量（艺术感/电影感/色彩协调/高级感）"
-    weights_file = "laion_aesthetic/aesthetic.onnx"
-    runtime = "onnxruntime + CLIP 特征"
-    note = "基于 CLIP 特征的美学回归头。依赖 semantic(CLIP) 提供的 embedding。"
+    runtime = "numpy + CLIP 特征"
+    note = (
+        "跑在 CLIP image embedding 上的小回归头（放入 models/aesthetic/ 权重即启用，"
+        "维度需与当前 CLIP 一致：B/32=512、L/14=768）；未放权重时用 CLIP 零样本审美（仍是真实推理）。"
+    )
 
-    def _load(self):
-        return create_onnx_session(self.weights_path())
+    def __init__(self, models_dir, registry=None):
+        super().__init__(models_dir, registry)
+        self._mlp = None
+        self._mlp_tried = False
+
+    def _ensure_mlp(self):
+        if self._mlp_tried:
+            return self._mlp
+        self._mlp_tried = True
+        from .aesthetic_mlp import load_aesthetic_mlp
+
+        adir = self.registry._model_dir("aesthetic") if self.registry else self.models_dir / "aesthetic"
+        for fname in ("aesthetic_mlp.npz", "aesthetic.npz", "aesthetic.pth", "aesthetic.pt"):
+            cand = adir / fname
+            if cand.exists():
+                self._mlp = load_aesthetic_mlp(cand)
+                if self._mlp is not None:
+                    print(f"[aesthetic] 已加载 LAION 美学回归头 ({self._mlp.in_dim}维) @ {cand}", flush=True)
+                break
+        return self._mlp
+
+    def available(self) -> bool:
+        return bool(self.registry and self.registry.clip_ready())
 
     def _infer(self, img, context):
-        raise NotImplementedError("LAION 美学推理待实现（需 CLIP embedding）")
+        clip = self.registry.clip
+        emb = self._embedding(img, context)
+        if emb is None:
+            return None
+        mlp = self._ensure_mlp()
+        if mlp is not None and mlp.in_dim == int(emb.shape[-1]):
+            return {"score": round(mlp.score(emb), 1), "source": "LAION 美学回归头", "real_model": True}
+        return {
+            "score": round(float(clip.aesthetic(emb)), 1),
+            "source": f"{getattr(clip, 'model_label', 'CLIP')} 零样本审美",
+            "real_model": False,
+        }
 
 
 class CompositionModel(ModelAdapter):
     name = "composition"
     doc_model = "DINOv2"
-    target = "构图质量（三分法/对称/引导线/视觉重心）"
-    weights_file = "dinov2/dinov2_vits14.onnx"
-    runtime = "onnxruntime / torch"
-    note = "Meta DINOv2 自监督特征，接构图分类/回归头评估构图。"
+    impl = "显著性多指标算法"
+    target = "构图质量（主体/平衡/引导线/留白/层次）"
+    runtime = "numpy"
+    note = "DINOv2 仅出特征、缺训练好的构图回归头；以显著性多指标真实算法等价评估构图。"
 
-    def _load(self):
-        return create_onnx_session(self.weights_path())
+    def available(self) -> bool:
+        return True
 
     def _infer(self, img, context):
-        raise NotImplementedError("DINOv2 构图推理待实现（放入权重后）")
+        comp = context.get("composition") if context else None
+        if comp is None:
+            from ..domain.scoring import composition_for_image
+
+            comp = composition_for_image(img)
+        return {"score": float(comp["score"]), "detail": comp, "source": self.impl}
 
 
 class SemanticModel(ModelAdapter):
     name = "semantic"
     doc_model = "CLIP"
+    impl = "CLIP 零样本场景识别"
     target = "场景分类 / 语义 / 风格识别 / 偏好学习"
-    weights_file = "clip/clip_visual.onnx"
-    runtime = "onnxruntime"
-    note = "OpenAI CLIP 视觉编码器，产出 Scene Embedding，供场景分类与偏好学习。"
+    runtime = "onnxruntime (CoreML/CUDA)"
+    note = "CLIP 视觉编码器 + 零样本场景库，产出场景类别与 image embedding，供分类与偏好学习。"
 
-    def _load(self):
-        return create_onnx_session(self.weights_path())
+    def available(self) -> bool:
+        return bool(self.registry and self.registry.clip_ready())
 
     def _infer(self, img, context):
-        # 放入权重后实现：→ {"embedding": [...], "scene": "...", "category": "..."}
-        raise NotImplementedError("CLIP 语义推理待实现（放入权重后）")
+        clip = self.registry.clip
+        emb = self._embedding(img, context)
+        if emb is None:
+            return None
+        face_count = int(context.get("face_count", 0)) if context else 0
+        cl = clip.classify(None, emb, face_count=face_count)
+        if not cl:
+            return None
+        return {
+            "category": cl.get("category"),
+            "score": float(cl.get("confidence", 0.0)),
+            "confidence": float(cl.get("confidence", 0.0)),
+            "top": cl.get("top"),
+            "embedding_dim": int(emb.shape[-1]),
+            "source": getattr(clip, "model_label", "CLIP"),
+        }
 
 
 class FaceModel(ModelAdapter):
     name = "face"
     doc_model = "InsightFace"
-    target = "人物质量（检测/闭眼/笑容/主角识别/聚类）"
-    weights_file = "insightface/scrfd_2.5g.onnx"
+    impl = "InsightFace SCRFD+106(+ArcFace)"
+    target = "人物质量（检测/闭眼/主角识别/聚类）"
     runtime = "onnxruntime + insightface"
-    note = "SCRFD 检测 + ArcFace 识别。落地后填充评分 V2.0 的人物专项层与闭眼检测。"
+    note = "SCRFD 检测 + 106 关键点闭眼 + ArcFace 识别；产出人脸质量分与闭眼标记。"
 
-    def _load(self):
-        return create_onnx_session(self.weights_path())
+    def available(self) -> bool:
+        return bool(self.registry and self.registry.face_ready())
 
     def _infer(self, img, context):
-        # 放入权重后实现：人脸框/关键点 → 闭眼/笑容/清晰度 → 人物质量分 + 闭眼标记
-        raise NotImplementedError("InsightFace 推理待实现（放入权重后）")
+        face = self.registry.face
+        # context 显式带了 face_info（哪怕是 None，表示「已判定无需/无人脸」）则复用，
+        # 避免对风景等非人物场景重复跑一次人脸检测。
+        if context and "face_info" in context:
+            info = context["face_info"]
+        else:
+            info = face.analyze(img)
+        if not info:
+            return None
+        out = dict(info)
+        out["quality"] = face.quality_score(info)
+        out["score"] = out["quality"]
+        out["source"] = "InsightFace SCRFD+106" + (" +ArcFace" if info.get("recognition") else "")
+        return out
 
 
-class EmotionModel(ModelAdapter):
+class _CLIPAnchorModel(ModelAdapter):
+    """情绪 / 叙事 / 瞬间共用：CLIP 零样本「好/坏锚点」相似度差评分。"""
+
+    method = ""  # clip 上的方法名
+
+    def available(self) -> bool:
+        return bool(self.registry and self.registry.clip_ready())
+
+    def _infer(self, img, context):
+        clip = self.registry.clip
+        emb = self._embedding(img, context)
+        if emb is None:
+            return None
+        score = getattr(clip, self.method)(emb)
+        if score is None:  # 旧 bank 无锚点 → 优雅降级
+            return None
+        return {"score": round(float(score), 1), "source": f"{getattr(clip, 'model_label', 'CLIP')} 零样本"}
+
+
+class EmotionModel(_CLIPAnchorModel):
     name = "emotion"
     doc_model = "EmoNet"
-    target = "情绪价值（快乐/惊喜/感动/悲伤/紧张）"
-    weights_file = "emonet/emonet.onnx"
-    runtime = "onnxruntime"
-    note = "情绪识别，产出 Emotion Score，纳入审美/情绪价值评估。"
-
-    def _load(self):
-        return create_onnx_session(self.weights_path())
-
-    def _infer(self, img, context):
-        raise NotImplementedError("EmoNet 推理待实现（放入权重后）")
+    impl = "CLIP 零样本情绪锚点"
+    target = "情绪价值（快乐/惊喜/感动/表情丰沛度）"
+    runtime = "onnxruntime + CLIP 特征"
+    method = "emotion"
+    note = "EmoNet 需人脸裁剪+转 ONNX；以 CLIP 零样本情绪锚点等价评估表情/情绪丰沛度。"
 
 
-class NarrativeModel(ModelAdapter):
+class NarrativeModel(_CLIPAnchorModel):
     name = "narrative"
     doc_model = "BLIP-2"
-    target = "叙事价值（图像描述/人物关系/事件理解）"
-    weights_file = "blip2/blip2.onnx"
-    runtime = "torch (GPU 推荐)"
-    note = "Salesforce BLIP-2 多模态，生成描述与叙事分。模型较大，建议 GPU。"
-
-    def _load(self):
-        raise NotImplementedError("BLIP-2 需 torch + GPU，放入权重后实现加载")
-
-    def _infer(self, img, context):
-        raise NotImplementedError("BLIP-2 叙事推理待实现")
+    impl = "CLIP 零样本叙事锚点"
+    target = "叙事价值（故事性/情境/事件理解）"
+    runtime = "onnxruntime + CLIP 特征"
+    method = "narrative"
+    note = "BLIP-2 为数 GB 多模态 LLM、CPU culling 不现实；以 CLIP 零样本叙事锚点等价评分（叙事是分数非生成描述）。"
 
 
-class MomentModel(ModelAdapter):
+class MomentModel(_CLIPAnchorModel):
     name = "moment"
     doc_model = "InternVideo2"
-    target = "瞬间价值（连拍时序/动作/决定性瞬间）"
-    weights_file = "internvideo2/internvideo2.onnx"
-    runtime = "torch (GPU 推荐)"
-    note = "连拍序列时序理解，识别决定性瞬间。对连拍组排序加权。建议 GPU。"
-
-    def _load(self):
-        raise NotImplementedError("InternVideo2 需 torch + GPU，放入权重后实现加载")
+    impl = "CLIP 零样本瞬间锚点 + 闭眼修正"
+    target = "瞬间价值（峰值动作/表情/决定性瞬间）"
+    runtime = "onnxruntime + CLIP 特征"
+    method = "moment"
+    note = "InternVideo2 为视频大模型、不适合单帧 culling；以 CLIP 零样本瞬间锚点等价评分，并按人脸睁闭眼修正。"
 
     def _infer(self, img, context):
-        raise NotImplementedError("InternVideo2 瞬间推理待实现")
+        out = super()._infer(img, context)
+        if out is None:
+            return None
+        face_info = context.get("face_info") if context else None
+        if face_info and face_info.get("any_closed"):
+            out["score"] = round(out["score"] * 0.82, 1)  # 闭眼削弱瞬间（与 scoring._apply_soft 一致）
+            out["source"] = out["source"] + "（含人脸睁闭眼）"
+        return out
 
 
 class ModelRegistry:
@@ -593,7 +675,8 @@ class ModelRegistry:
         # 打包内置模型根（只读）：用户数据目录缺模型时回退，使随安装包分发的模型开箱即用。
         self.bundled_dir = Path(bundled_dir) if bundled_dir else None
         self.settings_path = self.models_dir / "settings.json"
-        self._adapters = {cls.name: cls(self.models_dir) for cls in self.ORDER}
+        # 8 个深度推理适配器：持有 registry 反向引用，推理时惰性访问 clip/face 引擎。
+        self._adapters = {cls.name: cls(self.models_dir, self) for cls in self.ORDER}
         # CLIP 真实引擎（智能分类 + 深度审美/专项评分），ONNX + CoreML。
         # 优先用 Pro 的 ViT-L/14（更高分类精度），其特征库就绪时自动启用；否则用基础版 ViT-B/32。
         self.clip = CLIPEngine(self._clip_dir())
@@ -654,16 +737,7 @@ class ModelRegistry:
                 "active_pack": self.active_pack,
                 "packs": self.pack_status(),
             }
-        # Pro 增强版依赖 GPU：不支持 GPU 的电脑禁止切换/启用，给出明确提示。
-        if key == "pro" and not self.gpu.get("supported"):
-            return {
-                "ok": False,
-                "gpu_unsupported": True,
-                "reason": self.gpu.get("message") or "当前电脑不支持 GPU，无法启用 Pro 增强版",
-                "gpu": self.gpu,
-                "active_pack": self.active_pack,
-                "packs": self.pack_status(),
-            }
+        # Pro 增强包（CLIP / YOLO）纯 CPU 即可运行（有 GPU 时自动加速），不再因无 GPU 而禁止启用。
         if key == "pro" and not self.pro_downloaded():
             return {
                 "ok": False,
@@ -773,16 +847,7 @@ class ModelRegistry:
         pk = MODEL_PACKS.get(key)
         if not pk:
             return {"ok": False, "reason": "未知模型包", "packs": self.pack_status()}
-        # Pro 增强版依赖 GPU：下载前检测，不支持 GPU 则禁止下载并提示。
-        if key == "pro" and not self.gpu.get("supported"):
-            return {
-                "ok": False,
-                "gpu_unsupported": True,
-                "reason": self.gpu.get("message") or "当前电脑不支持 GPU，无法下载 Pro 增强版",
-                "gpu": self.gpu,
-                "packs": self.pack_status(),
-            }
-
+        # Pro 增强包（CLIP / YOLO）纯 CPU 即可运行（有 GPU 时自动加速），无 GPU 也允许下载。
         done, failed = [], []
         for f in pk["files"]:
             if f.get("built") or not f.get("url"):
@@ -837,6 +902,17 @@ class ModelRegistry:
 
     def get(self, name: str) -> ModelAdapter | None:
         return self._adapters.get(name)
+
+    def infer_models(self, img, context: dict | None = None) -> dict:
+        """统一跑全部 8 个深度推理适配器，返回 {name: 输出 dict | None}。
+
+        供评分流水线一次性获取所有深度维度的真实推理结果；适配器复用 context 里
+        已算好的中间结果（emb/category/technical/composition/face_info），避免重复计算。"""
+        ctx = context or {}
+        out: dict[str, dict | None] = {}
+        for name, adapter in self._adapters.items():
+            out[name] = adapter.infer(img, ctx)
+        return out
 
     def status(self) -> list:
         out = []
@@ -917,21 +993,14 @@ class ModelRegistry:
         return {"ok": True, "reason": "模型权重配置已保存", **self.config()}
 
     def set_deep_enabled(self, enabled: bool) -> dict:
-        if enabled and not self.gpu.get("supported"):
-            self.deep_enabled = False
-            self._write_settings()
-            return {
-                "enabled": False,
-                "ok": False,
-                "reason": self.gpu.get("message"),
-                "gpu": self.gpu,
-            }
+        # 深度模型（CLIP 评分）纯 CPU 即可运行（有 GPU 时自动加速），不再因无 GPU 而禁止开启。
         self.deep_enabled = bool(enabled)
         self._write_settings()
+        accel = "GPU 加速" if self.gpu.get("supported") else "CPU"
         return {
             "enabled": self.deep_enabled,
             "ok": True,
-            "reason": "深度模型已开启" if self.deep_enabled else "深度模型已关闭",
+            "reason": (f"深度模型已开启（{accel}）" if self.deep_enabled else "深度模型已关闭"),
             "gpu": self.gpu,
         }
 

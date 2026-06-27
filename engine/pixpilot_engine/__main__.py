@@ -22,6 +22,33 @@ def _exit_orphan() -> None:
     os._exit(0)
 
 
+def _parent_alive(parent_pid: int) -> bool:
+    """探测父进程是否存活——绝不向其发送可能终止它的信号。
+
+    Windows 上 `os.kill(pid, 0)` 实为 TerminateProcess(pid, 0)，会**杀死父进程**；
+    因此 Windows 走 OpenProcess + WaitForSingleObject 只读探测；POSIX 用 getppid + kill(0)。"""
+    if os.name == "nt":
+        import ctypes
+
+        SYNCHRONIZE = 0x00100000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+        if not handle:
+            return False  # 无法打开 → 父进程已不在
+        try:
+            # WAIT_OBJECT_0 (0) = 已收到信号（进程已退出）；WAIT_TIMEOUT (0x102) = 仍在运行
+            return kernel32.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel32.CloseHandle(handle)
+    if os.getppid() != parent_pid:  # 已被 init/launchd 收养 → 父进程没了
+        return False
+    try:
+        os.kill(parent_pid, 0)  # POSIX：信号 0 仅探测存活，不真正发信号
+        return True
+    except OSError:
+        return False
+
+
 def _watch_parent(parent_pid: int) -> None:
     """父进程（Electron 主进程）一旦消失就自杀，避免成为吃内存的孤儿进程。
 
@@ -52,13 +79,7 @@ def _watch_parent(parent_pid: int) -> None:
         kq = None  # kqueue 不可用 → 轮询兜底
 
     while True:
-        orphaned = os.getppid() != parent_pid  # 已被 init/launchd 收养 → 父进程没了
-        if not orphaned:
-            try:
-                os.kill(parent_pid, 0)  # 仅探测存活，不真正发信号
-            except OSError:
-                orphaned = True
-        if orphaned:
+        if not _parent_alive(parent_pid):
             _exit_orphan()
         if kq is not None:
             try:

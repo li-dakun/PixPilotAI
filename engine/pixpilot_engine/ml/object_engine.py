@@ -9,6 +9,7 @@ YOLOv10 无需 NMS，输出已去重 [1,300,6]=(x1,y1,x2,y2,score,cls)。纯 onn
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from pathlib import Path
 
@@ -110,6 +111,7 @@ class ObjectEngine:
         self.dir = Path(obj_dir)
         self._lock = threading.Lock()
         self._run_lock = threading.Lock()
+        self._serialize = True  # 仅 CoreML 需要串行；CPU/CUDA 的 Run 线程安全
         self._sess = None
         self._loaded = False
         self._providers: list[str] = []
@@ -143,6 +145,7 @@ class ObjectEngine:
                 ] or None
                 self._sess = ort.InferenceSession(str(self.dir / MODEL_FILE), providers=provs)
                 self._providers = self._sess.get_providers()
+                self._serialize = any("CoreML" in p for p in self._providers)
                 self._in = self._sess.get_inputs()[0].name
                 print(f"[object] 已加载 {MODEL_NAME} · {self.provider_label()}", flush=True)
             except Exception as e:
@@ -166,7 +169,8 @@ class ObjectEngine:
         if not self.available():
             return []
         blob, scale, (w0, h0) = self._preprocess(img)
-        with self._run_lock:
+        ctx = self._run_lock if self._serialize else contextlib.nullcontext()
+        with ctx:
             out = self._sess.run(None, {self._in: blob})[0]
         dets = out[0]  # [300,6]
         img_area = float(w0 * h0) or 1.0

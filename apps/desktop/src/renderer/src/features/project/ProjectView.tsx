@@ -1,4 +1,5 @@
 // ProjectView（project 切片）。从 AppShell 抽出，消费 AppStore。
+import { STATUS_LABEL } from "../../shared/constants";
 import { useAppStore } from "../../app/store";
 
 export function ProjectView(): React.JSX.Element {
@@ -20,6 +21,7 @@ export function ProjectView(): React.JSX.Element {
     total,
     analyzedTotal,
     favoriteTotal,
+    gridColumns,
   } = useAppStore();
 
   return (
@@ -73,7 +75,12 @@ export function ProjectView(): React.JSX.Element {
           </p>
         </div>
       ) : (
-        <div className="grid overview-grid">
+        <div
+          className="grid overview-grid"
+          style={{
+            gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
+          }}
+        >
           {projectPhotos.map((p) => (
             <figure
               className={`cell ${selected === p.id ? "sel" : ""}`}
@@ -93,14 +100,13 @@ export function ProjectView(): React.JSX.Element {
                   <div className="nothumb">{p.ext.toUpperCase()}</div>
                 )}
                 <div className="ptags">
-                  {p.status === "pick" && (
-                    <span className="ptag pick">精选</span>
+                  {p.status !== "none" && (
+                    <span className={`ptag ${p.status}`}>
+                      {STATUS_LABEL[p.status]}
+                    </span>
                   )}
                   {Boolean(p.favorite) && (
                     <span className="ptag fav">已收藏</span>
-                  )}
-                  {p.status === "reject" && (
-                    <span className="ptag reject">淘汰</span>
                   )}
                 </div>
                 {p.total != null && (

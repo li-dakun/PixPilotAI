@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from pathlib import Path
@@ -252,6 +253,7 @@ class CLIPEngine:
         self.dir = Path(clip_dir)
         self._lock = threading.Lock()
         self._run_lock = threading.Lock()  # CoreML 推理串行化（扫描多线程下更稳）
+        self._serialize = True  # 加载前默认串行；加载后仅 CoreML 需要（CPU/CUDA 的 Run 线程安全）
         self._sess = None
         self._bank: dict | None = None
         self._loaded = False
@@ -295,6 +297,8 @@ class CLIPEngine:
                 ] or None
                 self._sess = _make_session(self.dir / VISION_FILE, providers)
                 self._providers = self._sess.get_providers()
+                # 仅 CoreML 需要串行化；CPU / CUDA 上 onnxruntime 的 Run 线程安全，放开以提升多线程扫描吞吐。
+                self._serialize = any("CoreML" in p for p in self._providers)
                 # 自动识别输入/输出名（B/32=Qdrant、L/14=Xenova 命名不同），一套引擎两个模型通用
                 in0 = self._sess.get_inputs()[0]
                 self._in_name = in0.name
@@ -358,7 +362,8 @@ class CLIPEngine:
         if not self.available():
             return None
         x = self._preprocess(img)
-        with self._run_lock:
+        ctx = self._run_lock if self._serialize else contextlib.nullcontext()
+        with ctx:
             out = self._sess.run([self._out_name], {self._in_name: x})[0]
         return _l2(out[0].astype(np.float32))
 
