@@ -21,7 +21,7 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from ..domain import preference
-from .clip_engine import CLIPEngine
+from .clip_engine import BANK_FILE, MODEL_NAME, VISION_FILE, CLIPEngine, build_text_bank
 from .face_engine import FaceEngine
 from .object_engine import ObjectEngine
 
@@ -39,31 +39,31 @@ MODEL_WEIGHT_DEFAULTS = {
 # 可插拔模型包：基础版内置轻量模型，Pro 版下载增强模型包。
 _IF = "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l"
 _CLIP_V = "https://huggingface.co/Qdrant/clip-ViT-B-32-vision/resolve/main/model.onnx"
+# B/32 文本编码器 + 分词器：用于本地构建文本特征库（text_embeddings.npz）。
+# 基础包必须带上它们，否则 npz 永远建不出来、CLIP 无法 available（这是历史结构性缺口）。
+_CLIP_T = "https://huggingface.co/Qdrant/clip-ViT-B-32-text/resolve/main/model.onnx"
+_CLIP_TOK = "https://huggingface.co/Qdrant/clip-ViT-B-32-text/resolve/main/tokenizer.json"
 _YOLO = "https://huggingface.co/onnx-community/yolov10n/resolve/main/onnx/model.onnx"
 _HF_MIRROR = os.environ.get("PHOTOMIND_HF_MIRROR", "https://hf-mirror.com").rstrip("/")
 
+# 分层依据：按运行时是否能用 GPU 执行器划分。
+# - 基础版（basic）：全部强制走 CPU 的 InsightFace 模型（检测 / 闭眼 / 识别 / 性别年龄），
+#   纯 CPU 运行、无需 GPU，开箱即用。
+# - Pro 增强版（pro）：能走 CoreML / CUDA 等 GPU 执行器的模型（CLIP、YOLOv10），需 GPU 才下载/启用。
 MODEL_PACKS = {
     "basic": {
         "name": "基础版",
         "tier": "basic",
-        "desc": "内置轻量模型，开箱即用：场景识别 + 美学评分 + 人脸/闭眼检测",
+        "desc": "纯 CPU 运行、无需 GPU，开箱即用：人脸检测 + 闭眼检测 + 人脸识别/聚类/主角 + 性别年龄",
         "capabilities": [
-            "场景识别",
-            "多模态识别",
-            "图像编码",
-            "特征提取",
-            "美学评分",
             "人脸检测",
             "闭眼检测",
+            "人脸识别",
+            "人脸聚类",
+            "主角识别",
+            "性别年龄",
         ],
         "files": [
-            {
-                "path": "clip/clip_visual.onnx",
-                "label": "CLIP ViT-B/32 视觉编码器",
-                "url": _CLIP_V,
-                "size": 351686194,
-            },
-            {"path": "clip/text_embeddings.npz", "label": "CLIP 文本特征库（本地生成）", "built": True},
             {
                 "path": "face/det_10g.onnx",
                 "label": "SCRFD 人脸检测",
@@ -76,15 +76,6 @@ MODEL_PACKS = {
                 "url": _IF + "/2d106det.onnx",
                 "size": 5030888,
             },
-        ],
-    },
-    "pro": {
-        "name": "Pro 增强版",
-        "tier": "pro",
-        "desc": "下载增强模型包，启用目标检测、人脸识别/聚类/主角、性别年龄等高精度能力",
-        "capabilities": ["目标检测", "背景杂乱检测", "人脸识别", "人脸聚类", "主角识别", "性别年龄"],
-        "files": [
-            {"path": "object/yolov10n.onnx", "label": "YOLOv10 目标检测", "url": _YOLO, "size": 9386116},
             {
                 "path": "face/w600k_r50.onnx",
                 "label": "ArcFace 人脸识别",
@@ -99,67 +90,94 @@ MODEL_PACKS = {
             },
         ],
     },
+    "pro": {
+        "name": "Pro 增强版",
+        "tier": "pro",
+        "desc": "需 GPU（CoreML / CUDA）：CLIP 场景/美学/多模态深度评分 + YOLOv10 目标检测 / 背景杂乱检测",
+        "capabilities": [
+            "场景识别",
+            "多模态识别",
+            "图像编码 / 特征提取",
+            "美学评分",
+            "目标检测",
+            "背景杂乱检测",
+        ],
+        "files": [
+            {
+                "path": "clip/clip_visual.onnx",
+                "label": "CLIP ViT-B/32 视觉编码器",
+                "url": _CLIP_V,
+                "size": 351686194,
+            },
+            {"path": "clip/clip_text.onnx", "label": "CLIP ViT-B/32 文本编码器", "url": _CLIP_T},
+            {"path": "clip/text_tokenizer.json", "label": "CLIP ViT-B/32 分词器", "url": _CLIP_TOK},
+            {"path": "clip/text_embeddings.npz", "label": "CLIP 文本特征库（本地生成）", "built": True},
+            {"path": "object/yolov10n.onnx", "label": "YOLOv10 目标检测", "url": _YOLO, "size": 9386116},
+            # 注：ViT-L/14 高精度分类为「放入即启用」——引擎在 _clip_dir() 检测到 models/clip_l14/ 下
+            # 同空间的视觉/文本/分词器后会自动构建特征库并切换（见 _build_clip_bank）。当前没有与本引擎
+            # encode 路径直接兼容的 L/14 ONNX 免费直链（Qdrant 仅 B/32；Immich 的 L/14 为 open_clip 格式，
+            # I/O 与分词不同，需适配 encode 后才能接），故暂不做自动下载，避免下了 1.7GB 却构建失败。
+        ],
+    },
 }
 
 # 深度模型能力矩阵（诚实标注：已启用 / 下载 Pro 后启用 / 规划接入中），对应用户要求的能力清单。
 CAPABILITIES = [
-    {"key": "scene", "label": "场景识别", "model": "CLIP ViT-B/32", "pack": "basic"},
-    {"key": "multimodal", "label": "多模态识别", "model": "CLIP ViT-B/32", "pack": "basic"},
-    {"key": "encode", "label": "图像编码 / 特征提取", "model": "CLIP ViT-B/32", "pack": "basic"},
-    {"key": "aesthetic", "label": "美学评分", "model": "CLIP 零样本", "pack": "basic"},
+    # CLIP（CoreML/CUDA → GPU）能力归 Pro 增强版。
+    {"key": "scene", "label": "场景识别", "model": "CLIP ViT-B/32", "pack": "pro"},
+    {"key": "multimodal", "label": "多模态识别", "model": "CLIP ViT-B/32", "pack": "pro"},
+    {"key": "encode", "label": "图像编码 / 特征提取", "model": "CLIP ViT-B/32", "pack": "pro"},
+    {"key": "aesthetic", "label": "美学评分", "model": "CLIP 零样本", "pack": "pro"},
+    # InsightFace（强制 CPU）能力归基础版。
     {"key": "face_detect", "label": "人脸检测", "model": "InsightFace SCRFD", "pack": "basic"},
     {"key": "closed_eye", "label": "闭眼检测", "model": "106 关键点 EAR", "pack": "basic"},
     {"key": "object", "label": "目标检测", "model": "YOLOv10n", "pack": "pro"},
     {"key": "clutter", "label": "背景杂乱检测", "model": "YOLOv10n 目标统计", "pack": "pro"},
-    {"key": "face_rec", "label": "人脸识别 / 聚类 / 主角", "model": "ArcFace w600k", "pack": "pro"},
-    {"key": "genderage", "label": "性别 / 年龄", "model": "genderage", "pack": "pro"},
+    {"key": "face_rec", "label": "人脸识别 / 聚类 / 主角", "model": "ArcFace w600k", "pack": "basic"},
+    {"key": "genderage", "label": "性别 / 年龄", "model": "genderage", "pack": "basic"},
     {
         "key": "highres",
-        "label": "高精度检测",
+        "label": "高精度分类(ViT-L/14)",
         "model": "CLIP ViT-L/14",
         "pack": "pro",
         "planned": True,
-        "note": "ONNX 可下载（约 0.9GB），复用 CLIP 引擎做高精度分类/审美；下一步接入",
+        "note": "引擎已支持放入即启用：在 models/clip_l14/ 放同空间的视觉/文本/分词器即自动切换。"
+        "暂无与本引擎直接兼容的免费直链（Immich 为 open_clip 格式需适配），故未做自动下载。",
     },
     {
         "key": "composition",
         "label": "构图分析",
-        "model": "DINOv2",
-        "pack": "pro",
-        "planned": True,
-        "note": "DINOv2 ONNX 可下载；构图打分需再训回归头，规划中",
+        "model": "显著性多指标算法",
+        "pack": "basic",
+        "note": "已接入综合分：主体/平衡/引导线/留白/层次的真实显著性分析（非 DINOv2，后者需再训回归头）",
     },
     {
         "key": "technical",
         "label": "技术评分",
-        "model": "MUSIQ",
-        "pack": "pro",
-        "planned": True,
-        "note": "MUSIQ 官方无可用 ONNX（TF 模型）；现技术分用真实多指标算法(清晰/曝光/噪点/动态范围)",
+        "model": "多指标质量算法",
+        "pack": "basic",
+        "note": "已接入综合分：清晰/曝光/噪点/动态范围/色彩/白平衡多指标真实评估（MUSIQ 官方无 ONNX）",
     },
     {
         "key": "emotion",
         "label": "情绪识别",
-        "model": "EmoNet / FER+",
+        "model": "CLIP 零样本情绪锚点",
         "pack": "pro",
-        "planned": True,
-        "note": "FER+ ONNX 可在人脸区域上跑，规划中",
+        "note": "开启深度模型后接入综合分：CLIP 对情绪/表情丰沛度的零样本评估（CLIP 走 GPU，属 Pro 增强版）",
     },
     {
         "key": "narrative",
-        "label": "叙事 / 图像描述",
-        "model": "BLIP-2",
+        "label": "叙事评分",
+        "model": "CLIP 零样本叙事锚点",
         "pack": "pro",
-        "planned": True,
-        "note": "本地 CPU 跑多模态大模型不现实，建议 GPU / 云端，规划中",
+        "note": "开启深度模型后接入综合分：CLIP 对故事性/情境的零样本评分（CLIP 走 GPU，属 Pro 增强版）",
     },
     {
         "key": "moment",
         "label": "决定性瞬间",
-        "model": "InternVideo2",
+        "model": "CLIP 零样本瞬间锚点 + 人脸睁闭眼",
         "pack": "pro",
-        "planned": True,
-        "note": "视频级模型，本地不可行，建议 GPU / 云端，规划中",
+        "note": "开启深度模型后接入综合分：CLIP 对峰值动作/表情的零样本评分，并按人脸睁闭眼修正（CLIP 走 GPU，属 Pro 增强版）",
     },
 ]
 
@@ -548,17 +566,41 @@ class ModelRegistry:
         MomentModel,
     ]
 
-    def __init__(self, models_dir: Path):
+    def _roots(self) -> list[Path]:
+        """模型搜索根：用户数据目录优先（可写、可下载更新），其次打包内置目录（只读）。"""
+        return [r for r in (self.models_dir, self.bundled_dir) if r is not None]
+
+    def _model_dir(self, sub: str) -> Path:
+        """解析模型子目录：在各根中取首个已存在的；都不存在则返回用户数据目录下的路径（用于下载写入）。"""
+        for root in self._roots():
+            if (root / sub).exists():
+                return root / sub
+        return self.models_dir / sub
+
+    def _clip_dir(self) -> Path:
+        """选择生效的 CLIP 模型目录：ViT-L/14 特征库就绪时优先（精度更高），否则 B/32；
+        每种都先看用户数据目录、再看打包内置目录。"""
+        for sub in ("clip_l14", "clip"):
+            for root in self._roots():
+                d = root / sub
+                if (d / VISION_FILE).exists() and (d / BANK_FILE).exists():
+                    return d
+        return self.models_dir / "clip"
+
+    def __init__(self, models_dir: Path, bundled_dir: Path | None = None):
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        # 打包内置模型根（只读）：用户数据目录缺模型时回退，使随安装包分发的模型开箱即用。
+        self.bundled_dir = Path(bundled_dir) if bundled_dir else None
         self.settings_path = self.models_dir / "settings.json"
         self._adapters = {cls.name: cls(self.models_dir) for cls in self.ORDER}
-        # CLIP ViT-B/32 真实引擎（智能分类 + 深度审美/专项评分），ONNX + CoreML。
-        self.clip = CLIPEngine(self.models_dir / "clip")
+        # CLIP 真实引擎（智能分类 + 深度审美/专项评分），ONNX + CoreML。
+        # 优先用 Pro 的 ViT-L/14（更高分类精度），其特征库就绪时自动启用；否则用基础版 ViT-B/32。
+        self.clip = CLIPEngine(self._clip_dir())
         # InsightFace 人脸引擎（人脸检测 + 闭眼检测；Pro 放入 ArcFace 后启用人脸识别）。
-        self.face = FaceEngine(self.models_dir / "face")
+        self.face = FaceEngine(self._model_dir("face"))
         # YOLOv10 目标检测引擎（Pro 能力：主体识别 / 背景杂乱）。
-        self.object = ObjectEngine(self.models_dir / "object")
+        self.object = ObjectEngine(self._model_dir("object"))
         # 偏好/审美「数字分身」模型：存到 userData 根目录（data/ 的上级），
         # 这样即使删 data 重建数据库、重装/更新，也不丢已学的分身。跨相薄、跨重新导入累积。
         self.preference_path = self.models_dir.parent.parent / "photographer_twin.json"
@@ -592,9 +634,11 @@ class ModelRegistry:
         return "basic"
 
     def _sync_pack(self) -> None:
-        """把选中的包同步给各引擎：basic 下不跑 Pro 专属能力（性别年龄等）。"""
+        """同步选中包给各引擎。人脸识别 / 性别年龄改归基础版（纯 CPU），权重就位即启用，
+        与 basic/pro 选择无关；Pro 专属（GPU）能力（CLIP / YOLO）由各自引擎的权重就位与
+        active_pack 决定（见 object_ready）。"""
         if self.face is not None:
-            self.face.pro = self.active_pack == "pro"
+            self.face.pro = True
 
     def pro_downloaded(self) -> bool:
         return all(
@@ -607,6 +651,16 @@ class ModelRegistry:
             return {
                 "ok": False,
                 "reason": "未知模型包",
+                "active_pack": self.active_pack,
+                "packs": self.pack_status(),
+            }
+        # Pro 增强版依赖 GPU：不支持 GPU 的电脑禁止切换/启用，给出明确提示。
+        if key == "pro" and not self.gpu.get("supported"):
+            return {
+                "ok": False,
+                "gpu_unsupported": True,
+                "reason": self.gpu.get("message") or "当前电脑不支持 GPU，无法启用 Pro 增强版",
+                "gpu": self.gpu,
                 "active_pack": self.active_pack,
                 "packs": self.pack_status(),
             }
@@ -691,16 +745,24 @@ class ModelRegistry:
         out = []
         for cap in CAPABILITIES:
             key = cap["key"]
-            if cap.get("planned"):
+            pack = cap["pack"]
+            if key == "highres":
+                # 放入即启用：检测到 clip_l14 同空间模型则「已启用」，否则「规划中」（无自动下载）。
+                state = "ready" if self._clip_dir().name == "clip_l14" else "planned"
+            elif cap.get("planned"):
                 state = "planned"
-            elif cap["pack"] == "basic":
-                state = "ready" if (self.clip_ready() or self.face_ready()) else "missing"
             elif key in ("object", "clutter"):
+                # YOLO（GPU）属 Pro：权重就位即「已启用」，否则提示「下载 Pro」。
                 state = "ready" if (self.object is not None and self.object.files_ready()) else "download"
             elif key in ("face_rec", "genderage"):
-                state = "ready" if (self.face_ready() and self.face.rec_ready()) else "download"
+                # ArcFace / 性别年龄（CPU）属基础版：权重就位即启用，否则属基础包待补齐。
+                state = "ready" if (self.face_ready() and self.face.rec_ready()) else "missing"
+            elif pack == "pro":
+                # CLIP（GPU）深度能力：CLIP 权重就位（下载 Pro 包后）即启用，否则提示「下载 Pro」。
+                state = "ready" if self.clip_ready() else "download"
             else:
-                state = "download"
+                # 基础版纯 CPU 能力（人脸检测/闭眼/技术分/构图分）。
+                state = "ready" if (self.clip_ready() or self.face_ready()) else "missing"
             item = {**{k: cap[k] for k in ("key", "label", "model", "pack")}, "state": state}
             if cap.get("note"):
                 item["note"] = cap["note"]
@@ -711,6 +773,15 @@ class ModelRegistry:
         pk = MODEL_PACKS.get(key)
         if not pk:
             return {"ok": False, "reason": "未知模型包", "packs": self.pack_status()}
+        # Pro 增强版依赖 GPU：下载前检测，不支持 GPU 则禁止下载并提示。
+        if key == "pro" and not self.gpu.get("supported"):
+            return {
+                "ok": False,
+                "gpu_unsupported": True,
+                "reason": self.gpu.get("message") or "当前电脑不支持 GPU，无法下载 Pro 增强版",
+                "gpu": self.gpu,
+                "packs": self.pack_status(),
+            }
 
         done, failed = [], []
         for f in pk["files"]:
@@ -736,16 +807,33 @@ class ModelRegistry:
                         "expected": expected_size,
                     }
                 )
-        if done:  # 重建引擎以加载新模型（如 ArcFace / YOLO），无需重启
+        if done:  # 重建引擎以加载新模型，无需重启
             if key == "pro":
-                self.face = FaceEngine(self.models_dir / "face")
-                self.object = ObjectEngine(self.models_dir / "object")
-                self._sync_pack()
+                # Pro 含 CLIP（B/32）+ YOLO：构建 B/32 文本特征库让 CLIP 真正 available，重建目标检测引擎。
+                self.object = ObjectEngine(self._model_dir("object"))
+                self._build_clip_bank("clip", MODEL_NAME)
+                self._build_clip_bank("clip_l14", "CLIP ViT-L/14")
+                # 重选 CLIP 目录：L/14 特征库构建成功则自动升级到高精度分类，否则用 B/32。
+                self.clip = CLIPEngine(self._clip_dir())
             elif key == "basic":
-                self.clip = CLIPEngine(self.models_dir / "clip")
-                self.face = FaceEngine(self.models_dir / "face")
+                # 基础版含全部 InsightFace（检测/闭眼/识别/性别年龄）：重建人脸引擎并启用全部人脸能力。
+                self.face = FaceEngine(self._model_dir("face"))
+                self._sync_pack()
         print(f"[packs] 下载 {key}: 完成 {len(done)} 失败 {len(failed)}", flush=True)
         return {"ok": not failed, "downloaded": done, "failed": failed, "packs": self.pack_status()}
+
+    def _build_clip_bank(self, subdir: str, model_label: str) -> None:
+        """某 CLIP 目录的视觉/文本/分词器齐备且特征库未建时，本地构建文本特征库。
+        失败不影响整体——引擎按 _clip_dir() 回退到可用的模型。"""
+        d = self.models_dir / subdir
+        needed = [d / "clip_visual.onnx", d / "clip_text.onnx", d / "text_tokenizer.json"]
+        if not all(p.exists() for p in needed) or (d / BANK_FILE).exists():
+            return
+        try:
+            build_text_bank(d, model_label=model_label)
+            print(f"[packs] 已构建 {model_label} 文本特征库 @ {subdir}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[packs] 构建 {model_label} 特征库失败: {e}", flush=True)
 
     def get(self, name: str) -> ModelAdapter | None:
         return self._adapters.get(name)

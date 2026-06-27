@@ -6,6 +6,7 @@ import type {
   ClusterResultDto,
   DeepModelResult,
   DeleteAlbumResult,
+  DeletePhotosResult,
   EditorRenderPayload,
   EditorRenderResult,
   ExportResult,
@@ -25,6 +26,8 @@ import type {
   RetouchResult,
   ReweightOptions,
   ReweightResult,
+  ScoringRules,
+  ScoringRulesDto,
   ScanStatusDto,
   SidecarInfo,
   StatusResult,
@@ -36,6 +39,7 @@ import type { ImportedPluginDto, PluginImportResult, PluginLaunchRequest, Plugin
 export const IPC = {
   pickFolder: 'dialog:pick-folder',
   sidecarInfo: 'sidecar:info',
+  photoContextMenu: 'shell:photo-context-menu',
   scanStart: 'scan:start',
   scanStatus: 'scan:status',
   photosList: 'photos:list',
@@ -55,8 +59,11 @@ export const IPC = {
   photoRetouch: 'photo:retouch',
   editorRender: 'editor:render',
   photosReweight: 'photos:reweight',
+  scoringRulesGet: 'scoring:rules-get',
+  scoringRulesSave: 'scoring:rules-save',
   photosStatus: 'photos:status',
   photosFavorite: 'photos:favorite',
+  photosDelete: 'photos:delete',
   albumsList: 'albums:list',
   albumsDelete: 'albums:delete',
   categoriesRebuild: 'categories:rebuild',
@@ -110,6 +117,8 @@ export interface DesktopApi {
   getPathForFile(file: File): string
   pickFolder(): Promise<string | null>
   sidecarInfo(): Promise<SidecarInfo>
+  /** 右键弹出原生菜单：在文件夹中显示该图片（打开所在目录并选中文件）。 */
+  showPhotoContextMenu(path: string): Promise<void>
   startScan(root: string): Promise<{ job_id: string }>
   scanStatus(jobId: string): Promise<ScanStatusDto>
   listPhotos(
@@ -137,8 +146,14 @@ export interface DesktopApi {
   retouchPhoto(payload: RetouchPayload): Promise<RetouchResult>
   editorRender(payload: EditorRenderPayload): Promise<EditorRenderResult>
   reweight(opts: ReweightOptions): Promise<ReweightResult>
+  /** 读取评分规则（三大维度及子类型权重 + 中文标签 + 默认值）。 */
+  getScoringRules(): Promise<ScoringRulesDto>
+  /** 保存评分规则；root 非空时对该相薄即时重算并返回 updated 张数。 */
+  saveScoringRules(root: string, rules: ScoringRules): Promise<ScoringRulesDto>
   setStatus(root: string, ids: number[], status: PhotoStatus): Promise<StatusResult>
   setFavorite(ids: number[], favorite: boolean): Promise<FavoriteResult>
+  /** 删除照片：清除库记录并永久删除原始文件与缩略图。 */
+  deletePhotos(ids: number[]): Promise<DeletePhotosResult>
   listAlbums(): Promise<{ albums: AlbumDto[] }>
   deleteAlbum(albumId: number): Promise<DeleteAlbumResult>
   rebuildCategories(root: string): Promise<RebuildCategoriesResult>

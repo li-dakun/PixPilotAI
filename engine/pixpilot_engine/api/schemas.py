@@ -28,6 +28,10 @@ class FavoriteRequest(BaseModel):
     favorite: bool
 
 
+class DeletePhotosRequest(BaseModel):
+    ids: List[int]
+
+
 class DeepModelRequest(BaseModel):
     enabled: bool
 
@@ -55,6 +59,13 @@ class EditorRenderRequest(BaseModel):
     export_folder: str = ""
 
 
+class EditorIngestRequest(BaseModel):
+    """把外部宿主（如 Photoshop + Portraiture）产出的修图结果写回项目。"""
+
+    photo_id: int
+    src_path: str
+
+
 class PresetInspectRequest(BaseModel):
     path: str
     format: str = ""
@@ -72,3 +83,10 @@ class ReweightRequest(BaseModel):
     aesthetic: float
     specialized: float = 0.0
     reset: bool = False
+
+
+class ScoringRulesRequest(BaseModel):
+    """保存评分规则（三大维度及其子类型权重）。root 非空时对该相薄即时重算。"""
+
+    rules: dict
+    root: str = ""

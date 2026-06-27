@@ -57,6 +57,9 @@ def download_pack(req: PackDownloadRequest, ctx: AppContext = Depends(context_de
     result = registry.download_pack(req.pack)
     result["capabilities"] = registry.capabilities_status()
     result["active_pack"] = registry.active_pack
+    # GPU 不支持是「按要求禁止下载」的正常结果，原样返回供前端提示，不当作服务端错误。
+    if result.get("gpu_unsupported"):
+        return result
     if not result["ok"] and not result.get("downloaded"):
         raise HTTPException(500, f"模型包下载失败: {result.get('failed') or result.get('reason')}")
     return result
@@ -68,7 +71,10 @@ def select_pack(req: PackDownloadRequest, ctx: AppContext = Depends(context_dep)
     registry = ctx.scanner.registry
     result = registry.set_active_pack(req.pack)
     result["capabilities"] = registry.capabilities_status()
-    if not result["ok"] and not result.get("needs_download"):
+    # GPU 不支持 / 需先下载，都是正常业务结果，原样返回供前端提示。
+    if result.get("gpu_unsupported") or result.get("needs_download"):
+        return result
+    if not result["ok"]:
         raise HTTPException(400, result.get("reason") or "切换模型包失败")
     return result
 

@@ -87,7 +87,54 @@ class Database:
         self._conn.execute("PRAGMA temp_store=MEMORY")
         self._conn.executescript(SCHEMA)
         self._migrate()
+        self._reconcile_orphan_albums()
         self._conn.commit()
+
+    def _reconcile_orphan_albums(self) -> None:
+        """自我修复孤儿照片：album_id 为空 / 指向已不存在的相薄时，照片会从相薄列表与徽标里消失，
+        但所有按 path LIKE 的统计（总数/状态/分类/网格）仍计入 → 各处照片数量不一致。
+        这里按其原 album_id 分组，用组内路径的公共目录重建相薄并回填 album_id，使相薄徽标与实际内容一致。"""
+        valid = {r["id"] for r in self._conn.execute("SELECT id FROM albums").fetchall()}
+        rows = self._conn.execute("SELECT id, path, album_id FROM photos").fetchall()
+        groups: dict = {}
+        for r in rows:
+            aid = r["album_id"]
+            if aid is None or aid not in valid:
+                groups.setdefault(aid, []).append((int(r["id"]), r["path"]))
+        if not groups:
+            return
+        repaired = 0
+        rebuilt = 0
+        for items in groups.values():
+            try:
+                dirs = [os.path.dirname(p) for p in (p for _, p in items) if p]
+                if not dirs:
+                    continue
+                root = os.path.commonpath(dirs) if len(dirs) > 1 else dirs[0]
+                name = os.path.basename(root.rstrip(os.sep)) or root
+                existing = self._conn.execute(
+                    "SELECT id FROM albums WHERE path = ?", (root,)
+                ).fetchone()
+                new_id = (
+                    int(existing["id"])
+                    if existing
+                    else int(
+                        self._conn.execute(
+                            "INSERT INTO albums (name, path, created_at) VALUES (?, ?, ?)",
+                            (name, root, time.time()),
+                        ).lastrowid
+                    )
+                )
+                self._conn.executemany(
+                    "UPDATE photos SET album_id = ? WHERE id = ?",
+                    [(new_id, pid) for pid, _ in items],
+                )
+                repaired += len(items)
+                rebuilt += 1
+            except Exception as e:  # noqa: BLE001 — 修复失败也不能拖垮启动
+                print(f"[db] 跳过一组孤儿照片（无法重建相薄）：{e}", flush=True)
+        if repaired:
+            print(f"[db] 修复孤儿照片相薄归属：{repaired} 张 → {rebuilt} 个相薄", flush=True)
 
     def _migrate(self) -> None:
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(photos)").fetchall()}
@@ -143,8 +190,14 @@ class Database:
             album = self._conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
             if not album:
                 return {"deleted": False, "photo_count": 0, "thumbs": []}
+            # 该相薄的照片，外加「物理位于该文件夹但 album_id 悬空/为空」的孤儿照片一并清除——
+            # 否则删除后重新导入时，这些残留行会被扫描的 path 命中而跳过（has_path），导致用旧缓存不更新。
             photos = self._conn.execute(
-                "SELECT id, thumb_path FROM photos WHERE album_id = ?", (album_id,)
+                """SELECT id, thumb_path FROM photos
+                   WHERE album_id = :aid
+                      OR (path LIKE :like
+                          AND (album_id IS NULL OR album_id NOT IN (SELECT id FROM albums)))""",
+                {"aid": album_id, "like": self._like(album["path"])},
             ).fetchall()
             photo_ids = [int(p["id"]) for p in photos]
             group_ids = self._conn.execute(
@@ -164,8 +217,11 @@ class Database:
                     "DELETE FROM scores WHERE photo_id = ?",
                     [(pid,) for pid in photo_ids],
                 )
+                self._conn.executemany(
+                    "DELETE FROM photos WHERE id = ?",
+                    [(pid,) for pid in photo_ids],
+                )
             self._conn.execute("DELETE FROM groups WHERE root = ?", (album["path"],))
-            self._conn.execute("DELETE FROM photos WHERE album_id = ?", (album_id,))
             self._conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
             self._conn.commit()
         return {
@@ -173,6 +229,78 @@ class Database:
             "photo_count": len(photo_ids),
             "path": album["path"],
             "thumbs": [p["thumb_path"] for p in photos if p["thumb_path"]],
+        }
+
+    def prune_album_missing_paths(self, album_id: int, root: str, present_paths: set[str]) -> dict:
+        """Remove database rows for photos no longer present in the imported folder.
+
+        Incremental re-import must reflect additions, replacements and deletions from disk.
+        Keeping stale rows is what makes album counts, picker counts and the grid drift apart.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT id, path, thumb_path FROM photos
+                   WHERE album_id = ? OR path LIKE ?""",
+                (album_id, self._like(root)),
+            ).fetchall()
+            stale = [r for r in rows if r["id"] is not None and r["path"] not in present_paths]
+            if not stale:
+                return {"deleted": 0, "thumbs": []}
+            photo_ids = [int(r["id"]) for r in stale]
+            group_ids = self._conn.execute(
+                "SELECT id FROM groups WHERE root = ?", (root,)
+            ).fetchall()
+            if group_ids:
+                self._conn.executemany(
+                    "DELETE FROM group_members WHERE group_id = ?",
+                    [(int(g["id"]),) for g in group_ids],
+                )
+            self._conn.executemany(
+                "DELETE FROM group_members WHERE photo_id = ?",
+                [(pid,) for pid in photo_ids],
+            )
+            self._conn.executemany(
+                "DELETE FROM scores WHERE photo_id = ?",
+                [(pid,) for pid in photo_ids],
+            )
+            self._conn.executemany(
+                "DELETE FROM photos WHERE id = ?",
+                [(pid,) for pid in photo_ids],
+            )
+            self._conn.execute("DELETE FROM groups WHERE root = ?", (root,))
+            self._conn.commit()
+        return {
+            "deleted": len(photo_ids),
+            "thumbs": [r["thumb_path"] for r in stale if r["thumb_path"]],
+        }
+
+    def delete_photos(self, ids: list) -> dict:
+        """删除指定照片的所有数据库记录，返回其原图与缩略图磁盘路径，供上层物理删除。"""
+        if not ids:
+            return {"deleted": 0, "paths": [], "thumbs": []}
+        with self._lock:
+            placeholders = ",".join("?" for _ in ids)
+            rows = self._conn.execute(
+                f"SELECT id, path, thumb_path FROM photos WHERE id IN ({placeholders})",
+                list(ids),
+            ).fetchall()
+            if not rows:
+                return {"deleted": 0, "paths": [], "thumbs": []}
+            photo_ids = [int(r["id"]) for r in rows]
+            self._conn.executemany(
+                "DELETE FROM group_members WHERE photo_id = ?", [(pid,) for pid in photo_ids]
+            )
+            self._conn.executemany(
+                "DELETE FROM scores WHERE photo_id = ?", [(pid,) for pid in photo_ids]
+            )
+            self._conn.executemany(
+                "DELETE FROM photos WHERE id = ?", [(pid,) for pid in photo_ids]
+            )
+            self._conn.commit()
+        return {
+            "deleted": len(photo_ids),
+            "paths": [r["path"] for r in rows if r["path"]],
+            "thumbs": [r["thumb_path"] for r in rows if r["thumb_path"]],
         }
 
     def set_favorite(self, ids: list, fav: bool) -> None:
@@ -185,31 +313,68 @@ class Database:
 
     def insert_photo(self, score: dict | None = None, **f) -> int:
         with self._lock:
-            cur = self._conn.execute(
-                """INSERT OR IGNORE INTO photos
-                   (path, filename, ext, size, width, height, shot_at, camera,
-                    phash, exif_json, album_id, category, thumb_path, thumb_ok, created_at)
-                   VALUES (:path, :filename, :ext, :size, :width, :height, :shot_at,
-                           :camera, :phash, :exif_json, :album_id, :category, :thumb_path,
-                           :thumb_ok, :created_at)""",
-                f,
-            )
-            photo_id = int(cur.lastrowid)
-            if score is not None:
-                self._conn.execute(
-                    """INSERT OR REPLACE INTO scores
-                       (photo_id, sharpness, exposure, total, detail_json)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (
-                        photo_id,
-                        score["sharpness"],
-                        score["exposure"],
-                        score["total"],
-                        json.dumps(score, ensure_ascii=False),
-                    ),
-                )
+            self._upsert_photo_fields(f)
+            row = self._conn.execute("SELECT id FROM photos WHERE path = ?", (f["path"],)).fetchone()
+            photo_id = int(row["id"])
+            self._write_score(photo_id, score)
             self._conn.commit()
         return photo_id
+
+    def _upsert_photo_fields(self, f: dict) -> None:
+        # 路径已存在则「更新」而非忽略：重新导入时刷新分析结果（元数据/缩略图/分类），
+        # 不再沿用旧缓存。保留用户的人工标记（收藏/选片状态/锁定/偏好度）。
+        self._conn.execute(
+            """INSERT INTO photos
+               (path, filename, ext, size, width, height, shot_at, camera,
+                phash, exif_json, album_id, category, thumb_path, thumb_ok, created_at)
+               VALUES (:path, :filename, :ext, :size, :width, :height, :shot_at,
+                       :camera, :phash, :exif_json, :album_id, :category, :thumb_path,
+                       :thumb_ok, :created_at)
+               ON CONFLICT(path) DO UPDATE SET
+                   filename=excluded.filename, ext=excluded.ext, size=excluded.size,
+                   width=excluded.width, height=excluded.height, shot_at=excluded.shot_at,
+                   camera=excluded.camera, phash=excluded.phash, exif_json=excluded.exif_json,
+                   album_id=excluded.album_id, category=excluded.category,
+                   thumb_path=excluded.thumb_path, thumb_ok=excluded.thumb_ok""",
+            f,
+        )
+
+    def _write_score(self, photo_id: int, score: dict | None) -> None:
+        if score is not None:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO scores
+                   (photo_id, sharpness, exposure, total, detail_json)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    photo_id,
+                    score["sharpness"],
+                    score["exposure"],
+                    score["total"],
+                    json.dumps(score, ensure_ascii=False),
+                ),
+            )
+        else:
+            self._conn.execute("DELETE FROM scores WHERE photo_id = ?", (photo_id,))
+
+    def upsert_photos(self, items: list[dict]) -> int:
+        if not items:
+            return 0
+        with self._lock:
+            for item in items:
+                self._upsert_photo_fields(item["photo"])
+            paths = [item["photo"]["path"] for item in items]
+            placeholders = ",".join("?" for _ in paths)
+            rows = self._conn.execute(
+                f"SELECT id, path FROM photos WHERE path IN ({placeholders})",
+                paths,
+            ).fetchall()
+            ids_by_path = {r["path"]: int(r["id"]) for r in rows}
+            for item in items:
+                photo_id = ids_by_path.get(item["photo"]["path"])
+                if photo_id is not None:
+                    self._write_score(photo_id, item.get("score"))
+            self._conn.commit()
+        return len(items)
 
     @staticmethod
     def _attach_score_summary(row: dict) -> dict:

@@ -8,9 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 
 from ..context import AppContext
-from .deps import context_dep
-from .schemas import EditorRenderRequest, PresetInspectRequest, RetouchRequest
 from ..imaging import preset_profiles
+from .deps import context_dep
+from .schemas import (
+    EditorIngestRequest,
+    EditorRenderRequest,
+    PresetInspectRequest,
+    RetouchRequest,
+)
 
 router = APIRouter()
 
@@ -34,6 +39,12 @@ def retouched(filename: str, ctx: AppContext = Depends(context_dep)) -> FileResp
 def editor_render(req: EditorRenderRequest, ctx: AppContext = Depends(context_dep)) -> dict:
     """核心编辑器：按完整参数集渲染一张图（OpenCV 本地引擎），返回非破坏性 JPEG。"""
     return ctx.editing.render(req.photo_id, req.params, req.export, req.export_folder)
+
+
+@router.post("/editor/ingest")
+def editor_ingest(req: EditorIngestRequest, ctx: AppContext = Depends(context_dep)) -> dict:
+    """把外部宿主（Photoshop + Portraiture）的修图结果写回项目，返回 /retouched/ 预览地址。"""
+    return ctx.editing.ingest_external(req.photo_id, req.src_path)
 
 
 @router.post("/preset/inspect")

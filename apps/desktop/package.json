@@ -9,9 +9,22 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
+    "dist": "electron-vite build && electron-builder",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint src",
     "format": "prettier --write \"src/**/*.{ts,tsx}\""
+  },
+  "build": {
+    "appId": "ai.pixpilot.desktop",
+    "productName": "PixPilotAI",
+    "directories": { "output": "release" },
+    "files": ["out/**/*", "package.json"],
+    "extraResources": [
+      { "from": "resources/models", "to": "models" },
+      { "from": "../../engine/dist/pixpilot-engine", "to": "engine" }
+    ],
+    "mac": { "target": "dmg", "category": "public.app-category.photography" },
+    "win": { "target": "nsis" }
   },
   "dependencies": {
     "@pixpilot/contracts": "*",
@@ -25,7 +38,8 @@
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^33.2.0",
+    "electron": "^42.4.1",
+    "electron-builder": "^25.1.8",
     "electron-vite": "^3.0.0",
     "typescript": "^5.6.2",
     "vite": "^6.0.0"

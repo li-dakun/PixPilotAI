@@ -8,12 +8,51 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 
 from ..context import AppContext
-from ..domain import preference
-from ..domain.scoring import grade_of
+from ..domain import preference, scoring_config
+from ..domain.scoring import grade_of, reblend_from_config
 from .deps import context_dep
-from .schemas import ReweightRequest, ScanRequest
+from .schemas import ReweightRequest, ScanRequest, ScoringRulesRequest
 
 router = APIRouter()
+
+
+def _rules_payload(updated: int | None = None) -> dict:
+    payload = {
+        "rules": scoring_config.get_rules(),
+        "labels": scoring_config.labels(),
+        "defaults": scoring_config.defaults(),
+        "customized": scoring_config.customized(),
+    }
+    if updated is not None:
+        payload["updated"] = updated
+    return payload
+
+
+@router.get("/scoring/rules")
+def get_scoring_rules() -> dict:
+    """当前评分规则 + 子类型中文标签 + 默认值（前端弹框据此渲染）。"""
+    return _rules_payload()
+
+
+@router.post("/scoring/rules")
+def save_scoring_rules(req: ScoringRulesRequest, ctx: AppContext = Depends(context_dep)) -> dict:
+    """保存评分规则并对指定相薄即时重算（复用已存子项分，无需重新读图，整库秒级生效）。"""
+    scoring_config.save(req.rules)
+    updated = 0
+    if req.root:
+        scanner = ctx.scanner
+        root = str(Path(req.root).expanduser())
+        deep_on = bool(scanner.registry.deep_enabled)
+        items = []
+        for p in scanner.db.photos_with_detail(root):
+            d = p["detail"]
+            d.pop("category", None)  # photos_with_detail 注入的字段，不写回 detail_json
+            total = reblend_from_config(d, deep_on)
+            items.append((total, json.dumps(d, ensure_ascii=False), p["id"]))
+        scanner.db.update_score_totals(items)
+        updated = len(items)
+        print(f"[scoring-rules] root={root} 即时重算 {updated} 张 (deep={deep_on})", flush=True)
+    return _rules_payload(updated)
 
 
 @router.post("/rescore")

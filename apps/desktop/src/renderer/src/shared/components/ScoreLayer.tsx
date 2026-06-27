@@ -1,11 +1,11 @@
 export function ScoreLayer({
   title,
   score,
-  dims
+  dims,
 }: {
-  title: string
-  score: number
-  dims: Array<[string, number | null]>
+  title: string;
+  score: number;
+  dims: Array<[string, number | null]>;
 }): React.JSX.Element {
   return (
     <div className="slayer">
@@ -32,5 +32,5 @@ export function ScoreLayer({
         </div>
       ))}
     </div>
-  )
+  );
 }

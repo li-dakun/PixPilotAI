@@ -20,6 +20,9 @@ class Settings:
 
     data_dir: Path
     port: int = 8765
+    # 打包内置模型根目录（只读）：开发期为 apps/desktop/resources/models，打包后为 resourcesPath/models。
+    # 用户数据目录缺模型时回退到这里，使随安装包分发的模型开箱即用。
+    bundled_models: Path | None = None
 
     @property
     def models_dir(self) -> Path:

@@ -14,6 +14,8 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image, ImageFilter
 
+from . import scoring_config
+
 WORK = 512  # 评分工作尺寸（长边），平衡精度与速度
 
 # 场景 → 评分模式（与需求文档 V6.0 的智能分类对齐）
@@ -71,7 +73,26 @@ SPECIALIZED_LABEL = {
     "sports": "体育瞬间",
 }
 
-# 技术质量内部权重（V2.0 技术质量 35% 的细分）
+# 深度软维度（情绪 / 叙事 / 决定性瞬间）按门类的相对权重，开启深度模型后并入综合分。
+# 人像/儿童重情绪，街拍/婚礼重叙事，体育重瞬间；静物类整体占比低。三者和为 1。
+MODE_SOFT_WEIGHTS = {
+    "portrait": {"emotion": 0.60, "narrative": 0.20, "moment": 0.20},
+    "children": {"emotion": 0.55, "narrative": 0.10, "moment": 0.35},
+    "wedding": {"emotion": 0.40, "narrative": 0.35, "moment": 0.25},
+    "street": {"emotion": 0.15, "narrative": 0.45, "moment": 0.40},
+    "sports": {"emotion": 0.15, "narrative": 0.25, "moment": 0.60},
+    "pet": {"emotion": 0.45, "narrative": 0.20, "moment": 0.35},
+    "landscape": {"emotion": 0.20, "narrative": 0.60, "moment": 0.20},
+    "flower": {"emotion": 0.30, "narrative": 0.55, "moment": 0.15},
+    "architecture": {"emotion": 0.15, "narrative": 0.65, "moment": 0.20},
+    "product": {"emotion": 0.20, "narrative": 0.60, "moment": 0.20},
+    "food": {"emotion": 0.30, "narrative": 0.55, "moment": 0.15},
+}
+# 软维度并入综合分的占比（其余为技术/构图/审美/专项的主干分）。
+SOFT_BLEND = 0.12
+
+# 技术/构图/审美的子类型默认权重（与 scoring_config.DEFAULT_RULES 一致）。
+# 实际评分读取 scoring_config（用户可在「设置 → 评分规则」动态调整）；以下常量保留为文档化默认值。
 TECH_W = {
     "sharpness": 0.30,
     "exposure": 0.25,
@@ -307,6 +328,53 @@ def _creativity(hsv: np.ndarray, gray: np.ndarray, sal: np.ndarray) -> float:
 
 # ---------------- 等级与标签 ----------------
 CLIP_LABEL = "CLIP ViT-B/32"
+
+
+def reblend_from_config(detail: dict, deep_on: bool) -> float:
+    """按当前「评分规则」从已存子项分即时重算 technical/composition/aesthetic/total/grade。
+
+    供「设置 → 评分规则」保存后即时重算使用：直接复用库中已存的各子类型分（清晰度、
+    曝光、主体、光影…），按新子类型权重重算三大维度分，再按新三大维度相对权重合成综合分，
+    无需重新读图，因此对整库照片秒级生效。深度模型开启且已有专项层分时纳入专项层并用严格分档。
+    返回新综合分（同时已就地修改 detail）。
+    """
+    tw, cw, aw = scoring_config.tech_weights(), scoring_config.comp_weights(), scoring_config.aes_weights()
+    gw = scoring_config.general_weights()
+    tech = detail.get("technical") or {}
+    comp = detail.get("composition") or {}
+    aes = detail.get("aesthetic") or {}
+    t = round(sum(float(tech.get(k, 0.0)) * w for k, w in tw.items()), 1)
+    c = round(sum(float(comp.get(k, 0.0)) * w for k, w in cw.items()), 1)
+    a = round(sum(float(aes.get(k, 0.0)) * w for k, w in aw.items()), 1)
+    tech["score"], comp["score"], aes["score"] = t, c, a
+    detail["technical"], detail["composition"], detail["aesthetic"] = tech, comp, aes
+
+    spec = detail.get("specialized") or {}
+    s = float(spec.get("score") or 0.0)
+    prev_w = detail.get("weights") or {}
+    spec_share = float(prev_w.get("specialized") or 0.0) if (deep_on and s > 0) else 0.0
+    gen_scale = 1.0 - spec_share
+    wt, wc, wa = gw["technical"] * gen_scale, gw["composition"] * gen_scale, gw["aesthetic"] * gen_scale
+    denom = wt + wc + wa + spec_share or 1.0
+    base = (t * wt + c * wc + a * wa + s * spec_share) / denom
+    penalty = float(detail.get("problem_penalty") or 0.0)
+    total = round(_clip(base - penalty), 1)
+
+    detail["total"] = total
+    detail["grade"] = grade_of_strict(total) if (deep_on and s > 0) else grade_of(total)
+    detail["weights"] = {
+        "technical": round(wt, 4),
+        "composition": round(wc, 4),
+        "aesthetic": round(wa, 4),
+        "specialized": round(spec_share, 4),
+    }
+    detail["custom_weight"] = scoring_config.customized()
+    if isinstance(detail.get("pipeline"), dict):
+        detail["pipeline"]["composition_score"] = c
+        detail["pipeline"]["aesthetic_score"] = a
+        detail["pipeline"]["total_score"] = total
+        detail["pipeline"]["auto_pick"] = total >= 80
+    return total
 
 
 def grade_of(total: float) -> str:
@@ -748,7 +816,7 @@ def compute_scores(
         "noise": round(_noise(gray), 1),
         "dynamic_range": round(_dynamic_range(gray), 1),
     }
-    technical["score"] = round(sum(technical[k] * w for k, w in TECH_W.items()), 1)
+    technical["score"] = round(sum(technical[k] * w for k, w in scoring_config.tech_weights().items()), 1)
 
     sal = _saliency(gray)
     composition = {
@@ -758,7 +826,7 @@ def compute_scores(
         "space": round(_space(sal), 1),
         "layers": round(_layers(gray), 1),
     }
-    composition["score"] = round(sum(composition[k] * w for k, w in COMP_W.items()), 1)
+    composition["score"] = round(sum(composition[k] * w for k, w in scoring_config.comp_weights().items()), 1)
 
     mood_score, mood_tag = _mood(rgb, gray)
     aesthetic = {
@@ -768,10 +836,17 @@ def compute_scores(
         "style": round(_style_unity(hsv, gray), 1),
         "creativity": round(_creativity(hsv, gray, sal), 1),
     }
-    aesthetic["score"] = round(sum(aesthetic[k] * w for k, w in AES_W.items()), 1)
+    aesthetic["score"] = round(sum(aesthetic[k] * w for k, w in scoring_config.aes_weights().items()), 1)
 
     mode = CATEGORY_MODE.get(category or "", "street")
-    w = MODE_WEIGHTS[mode]
+    w = dict(MODE_WEIGHTS[mode])
+    # 用户自定义三大维度相对权重时，覆盖场景默认的通用三层（专项层占比保留，维持场景自适应）。
+    if scoring_config.customized():
+        g = scoring_config.general_weights()
+        gen_scale = 1.0 - w["specialized"]
+        w["technical"] = round(g["technical"] * gen_scale, 4)
+        w["composition"] = round(g["composition"] * gen_scale, 4)
+        w["aesthetic"] = round(g["aesthetic"] * gen_scale, 4)
     spec_label = SPECIALIZED_LABEL.get(mode)
     specialized = (
         {
@@ -826,6 +901,31 @@ def compute_scores(
     if deep_enabled:
         _apply_deep_models(result, img, category, registry, embedding, penalty)
     return result
+
+
+def _apply_soft_dimensions(result: dict, clip, emb, mode: str, face_info) -> float | None:
+    """情绪 / 叙事 / 决定性瞬间：CLIP 零样本真实评分（+ 人脸睁闭眼修正瞬间）。
+    写入 result 与 pipeline，并返回按门类权重融合的软维度分；锚点缺失（旧 bank）返回 None。"""
+    emo = clip.emotion(emb)
+    narr = clip.narrative(emb)
+    mom = clip.moment(emb)
+    if emo is None or narr is None or mom is None:
+        return None
+    # 决定性瞬间：检出闭眼/眯眼明显削弱瞬间质量（峰值表情应睁眼）
+    if face_info and face_info.get("any_closed"):
+        mom *= 0.82
+    emo, narr, mom = round(float(emo), 1), round(float(narr), 1), round(float(mom), 1)
+    label = getattr(clip, "model_label", CLIP_LABEL)
+    src = f"{label} 零样本"
+    result["emotion"] = {"score": emo, "source": src}
+    result["narrative"] = {"score": narr, "source": src}
+    result["moment"] = {"score": mom, "source": src + ("（含人脸睁闭眼）" if face_info else "")}
+    w = MODE_SOFT_WEIGHTS.get(mode, {"emotion": 0.34, "narrative": 0.33, "moment": 0.33})
+    if isinstance(result.get("pipeline"), dict):
+        result["pipeline"]["emotion_score"] = emo
+        result["pipeline"]["narrative_score"] = narr
+        result["pipeline"]["moment_score"] = mom
+    return emo * w["emotion"] + narr * w["narrative"] + mom * w["moment"]
 
 
 def _apply_deep_models(result: dict, img, category, registry, embedding, penalty: float) -> None:
@@ -902,8 +1002,14 @@ def _apply_deep_models(result: dict, img, category, registry, embedding, penalty
     total_penalty = min(40.0, sum(float(p["penalty"]) for p in result.get("problems", [])))
     result["problem_penalty"] = round(total_penalty, 1)
 
+    # 深度软维度：情绪 / 叙事 / 决定性瞬间（CLIP 零样本 + 人脸睁闭眼，可本地运行的真实信号），
+    # 按门类权重并入综合分的 SOFT_BLEND 比例——使这三维真正参与评分，而非仅展示。
+    soft = _apply_soft_dimensions(result, clip, emb, mode, face_info)
+
     # 综合分维持合理量纲，「严格」由 grade_of_strict 的高分档阈值体现（同分更难拿高等级），
-    # 同时综合分本身已被 CLIP 真实审美/专项 + 人脸质量重排（与纯算法明显不同）。
+    # 同时综合分本身已被 CLIP 真实审美/专项 + 人脸质量 + 软维度重排（与纯算法明显不同）。
+    if soft is not None:
+        base = (1.0 - SOFT_BLEND) * base + SOFT_BLEND * soft
     result["total"] = round(_clip(base - total_penalty), 1)
     result["grade"] = grade_of_strict(result["total"])
     has_face = bool(face_info and face_info.get("face_count", 0) > 0)
@@ -1039,16 +1145,32 @@ def _deep_cards(
     real = {
         "semantic": ("CLIP ViT-B/32", scene_conf, f"真实推理 · 场景识别（{scene}）"),
         "aesthetic": ("CLIP 审美（零样本）", aes_score, "真实推理 · CLIP 零样本审美评估"),
+        "technical": (
+            "多指标质量算法",
+            result["technical"]["score"],
+            "真实算法 · 清晰/曝光/噪点/动态范围/色彩/白平衡",
+        ),
+        "composition": (
+            "显著性多指标算法",
+            result["composition"]["score"],
+            "真实算法 · 主体/平衡/引导线/留白/层次",
+        ),
     }
+    # 情绪 / 叙事 / 决定性瞬间：CLIP 零样本真实评分（bank 含锚点时）
+    for name, label, msg in (
+        ("emotion", "CLIP 情绪（零样本）", "真实推理 · CLIP 零样本情绪/表情评估"),
+        ("narrative", "CLIP 叙事（零样本）", "真实推理 · CLIP 零样本故事性/情境评估"),
+        ("moment", "CLIP 瞬间（零样本）", "真实推理 · CLIP 零样本决定性瞬间评估"),
+    ):
+        sc = (result.get(name) or {}).get("score")
+        if sc is not None:
+            real[name] = (label, sc, msg)
     if face_info and face_info.get("face_count", 0) > 0:
         fmsg = f"真实推理 · 检测 {face_info['face_count']} 张人脸" + (
             "，有闭眼/眯眼" if face_info.get("any_closed") else "，睁眼正常"
         )
         real["face"] = ("InsightFace SCRFD+106点", result["specialized"].get("score"), fmsg)
-    proxy_note = {
-        "technical": "MUSIQ 权重未接入，技术分暂由纯算法给出",
-        "composition": "DINOv2 权重未接入，构图分暂由纯算法给出",
-    }
+    proxy_note = {}
     cards = []
     for m in registry.status():
         name = m.get("name")

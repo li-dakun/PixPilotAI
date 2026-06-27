@@ -24,6 +24,10 @@ __pycache__/
 docs/
 prototype/
 
+# Bundled model weights (large; ship via packaging/LFS, not git).
+# Keep the small text-embedding bank (.npz) — runtime needs only clip_visual.onnx + the bank.
+apps/desktop/resources/models/**/*.onnx
+
 # OS / editor
 .DS_Store
 *.log

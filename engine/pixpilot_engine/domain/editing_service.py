@@ -104,3 +104,37 @@ class EditingService:
             "path": str(out_path),
             "export_path": export_path,
         }
+
+    def ingest_external(self, photo_id: int, src_path: str) -> dict:
+        """把外部宿主（Photoshop + Portraiture）产出的图像写回 edits_dir，
+        作为该照片当前的非破坏修图结果，并返回可供前端预览的 /retouched/ 地址。"""
+        scanner = self.scanner
+        row = scanner.db.get_photo(photo_id)
+        if not row:
+            raise EngineError(404, "照片不存在")
+        src = Path(src_path)
+        if not src.is_file():
+            raise EngineError(404, "修图结果文件不存在")
+        digest = hashlib.md5(
+            f"{photo_id}:{src.stat().st_mtime_ns}:{src.stat().st_size}".encode()
+        ).hexdigest()[:16]
+        out_name = f"ed-{photo_id}-port-{digest}.jpg"
+        out_path = scanner.edits_dir / out_name
+        try:
+            img = Image.open(src)
+            img = ImageOps.exif_transpose(img)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(out_path, "JPEG", quality=94, subsampling=0, optimize=True)
+        except EngineError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise EngineError(500, f"写回修图结果失败: {e}")
+        print(f"[editor] ingest id={photo_id} <- {src.name} -> {out_name}", flush=True)
+        return {
+            "ok": True,
+            "photo_id": photo_id,
+            "filename": out_name,
+            "url": f"/retouched/{out_name}",
+            "path": str(out_path),
+        }

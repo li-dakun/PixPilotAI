@@ -1,6 +1,5 @@
 // 照片网格单元（library 切片）。从 App.tsx 的网格 .map 抽出，纯展示 + 回调 props。
-import type { PhotoDto } from '@pixpilot/contracts'
-import { STATUS_LABEL } from '../../shared/constants'
+import type { PhotoDto } from "@pixpilot/contracts";
 
 export function PhotoCard({
   photo: p,
@@ -9,18 +8,29 @@ export function PhotoCard({
   inCompare,
   onSelect,
   onPreview,
-  onAddCompare
+  onAddCompare,
+  onDelete,
 }: {
-  photo: PhotoDto
-  port: number
-  active: boolean
-  inCompare: boolean
-  onSelect: () => void
-  onPreview: () => void
-  onAddCompare: () => void
+  photo: PhotoDto;
+  port: number;
+  active: boolean;
+  inCompare: boolean;
+  onSelect: () => void;
+  onPreview: () => void;
+  onAddCompare: () => void;
+  onDelete: () => void;
 }): React.JSX.Element {
   return (
-    <figure className={`cell ${active ? 'sel' : ''}`} onClick={onSelect} onDoubleClick={onPreview}>
+    <figure
+      className={`cell ${active ? "sel" : ""}`}
+      onClick={onSelect}
+      onDoubleClick={onPreview}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onSelect();
+        void window.api.showPhotoContextMenu(p.path);
+      }}
+    >
       <div className="cellimg">
         {p.thumb_ok ? (
           <img
@@ -32,19 +42,38 @@ export function PhotoCard({
         ) : (
           <div className="nothumb">{p.ext.toUpperCase()}</div>
         )}
-        {p.status !== 'none' && (
-          <span className={`sdot ${p.status}`} title={STATUS_LABEL[p.status]} />
+        <div className="ptags">
+          {p.status === "pick" && <span className="ptag pick">精选</span>}
+          {Boolean(p.favorite) && <span className="ptag fav">已收藏</span>}
+          {p.status === "reject" && <span className="ptag reject">淘汰</span>}
+        </div>
+        {p.total != null && (
+          <span className="sbadge">{Math.round(p.total)}</span>
         )}
-        {p.total != null && <span className="sbadge">{Math.round(p.total)}</span>}
         <button
-          className={`addcmp ${inCompare ? 'on' : ''}`}
-          title={inCompare ? '已加入对比' : '加入对比'}
+          className={`addcmp ${inCompare ? "on" : ""}`}
+          title={inCompare ? "已加入对比" : "加入对比"}
           onClick={(e) => {
-            e.stopPropagation()
-            onAddCompare()
+            e.stopPropagation();
+            onAddCompare();
           }}
         >
           ⇄
+        </button>
+        <button
+          className="celldel"
+          title="删除照片及原始文件"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete();
+          }}
+        >
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden>
+            <path
+              fill="currentColor"
+              d="M9 3h6l1 2h4v2H4V5h4l1-2zm-3 6h12l-1 11a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2L6 9zm4 2v8h2v-8h-2zm4 0v8h2v-8h-2z"
+            />
+          </svg>
         </button>
       </div>
       <figcaption>
@@ -53,5 +82,5 @@ export function PhotoCard({
         </span>
       </figcaption>
     </figure>
-  )
+  );
 }

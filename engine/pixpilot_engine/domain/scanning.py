@@ -13,13 +13,14 @@ import subprocess
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 from ..infra.db import MAX_SCAN_FILES, Database
+from ..ml.clip_engine import PERSON_CATEGORIES
 from ..ml.registry import ModelRegistry
 from . import preference
 from .scoring import compute_scores
@@ -71,13 +72,26 @@ def _supported() -> set:
 SUPPORTED_EXTS = _supported()
 
 THUMB_SIZE = 320
-ANALYSIS_LONG_EDGE = 960
+ANALYSIS_LONG_EDGE = 768
 PREVIEW_LONG_EDGE = 4096
 DHASH_SIZE = 8
+DB_WRITE_BATCH = 256
 EXIF_IFD = 0x8769
 TAG_DATETIME_ORIGINAL = 36867
 TAG_DATETIME = 306
 TAG_MODEL = 272
+
+
+def _env_int(name: str, default: int, *, low: int, high: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, value))
+
+
+SCAN_WORKER_CAP = _env_int("PIXPILOT_SCAN_WORKERS", 6, low=1, high=16)
+DEEP_SCAN_WORKER_CAP = _env_int("PIXPILOT_DEEP_SCAN_WORKERS", 3, low=1, high=8)
 
 
 def compute_dhash(img: Image.Image, size: int = DHASH_SIZE) -> str:
@@ -109,16 +123,33 @@ def _skin_ratio_ycbcr(pixels: list[tuple[int, int, int]]) -> float:
     return hits / total
 
 
-def classify_category(img: Image.Image, path: Path, exif_info: dict, clip=None, embedding=None) -> str:
+def classify_category(
+    img: Image.Image,
+    path: Path,
+    exif_info: dict,
+    clip=None,
+    embedding=None,
+    face=None,
+) -> str:
     """智能主题识别。
 
-    首选 CLIP ViT-B/32 零样本分类（看画面语义，不依赖文件名/EXIF，人像/风景/花卉/建筑等
-    跨门类判定准确）。CLIP 权重缺失时回退到目录/文件名关键词 + EXIF + 颜色/边缘启发式。
+    首选 CLIP 零样本分类（看画面语义，不依赖文件名/EXIF，人像/风景/花卉/建筑等跨门类判定准确）。
+    仅在「有人物迹象却没判成人物」时才动用人脸检测做强先验（按需触发，不对每张图都跑人脸，
+    控制扫描成本），把误入静物门类的人像救回来。只有 CLIP 权重缺失时才回退到关键词 + EXIF + 颜色启发式。
     """
     if clip is not None and clip.available():
-        cl = clip.classify(img, embedding)
-        if cl and cl.get("category"):
-            return cl["category"]
+        cl = clip.classify(img, embedding, face_count=0)
+        if cl:
+            chosen = cl.get("category")
+            person_mass = float(cl.get("person_mass", 0.0))
+            # 仅在有一定人物概率质量却没判成人物门类时，才花成本做人脸检测确认。
+            ambiguous = person_mass >= 20.0 and chosen not in PERSON_CATEGORIES
+            if ambiguous and face is not None and face.available():
+                info = face.analyze(img)
+                fc = int(info.get("face_count", 0)) if info else 0
+                if fc > 0:
+                    cl = clip.classify(img, embedding, face_count=fc) or cl
+            return cl.get("category")
 
     text = str(path).lower()
     scores = {
@@ -445,18 +476,26 @@ class ScanJob:
         self.root = str(root)
         self.album_id = album_id
         self.state = "running"
+        self.phase = "indexing"
         self.total = 0
         self.total_found = 0
         self.done = 0
+        self.indexed = 0
+        self.analyzed = 0
+        self.deleted = 0
         self.current: str | None = None
         self.error: str | None = None
         self.warning: str | None = None
         self._lock = threading.Lock()
 
-    def inc(self, current_name: str) -> None:
+    def inc(self, current_name: str, phase: str | None = None) -> None:
         with self._lock:
             self.done += 1
             self.current = current_name
+            if phase == "indexing":
+                self.indexed += 1
+            elif phase == "analyzing":
+                self.analyzed += 1
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -464,9 +503,13 @@ class ScanJob:
                 "id": self.id,
                 "root": self.root,
                 "state": self.state,
+                "phase": self.phase,
                 "total": self.total,
                 "total_found": self.total_found,
                 "done": self.done,
+                "indexed": self.indexed,
+                "analyzed": self.analyzed,
+                "deleted": self.deleted,
                 "current": self.current,
                 "error": self.error,
                 "warning": self.warning,
@@ -474,7 +517,7 @@ class ScanJob:
 
 
 class Scanner:
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, bundled_models: Path | None = None):
         data_dir.mkdir(parents=True, exist_ok=True)
         self.thumbs_dir = data_dir / "thumbs"
         self.previews_dir = data_dir / "previews"
@@ -483,7 +526,7 @@ class Scanner:
         self.previews_dir.mkdir(exist_ok=True)
         self.edits_dir.mkdir(exist_ok=True)
         self.db = Database(data_dir / "photomind.db")
-        self.registry = ModelRegistry(data_dir / "models")
+        self.registry = ModelRegistry(data_dir / "models", bundled_dir=bundled_models)
         self._jobs: dict = {}
         threading.Thread(target=self._backfill_missing_categories, daemon=True).start()
 
@@ -607,7 +650,10 @@ class Scanner:
                 clip = self.registry.clip
                 emb = clip.embed_image(img) if (clip and clip.available()) else None
                 self.db.update_category(
-                    row["id"], classify_category(img, path, exif_info, clip=clip, embedding=emb)
+                    row["id"],
+                    classify_category(
+                        img, path, exif_info, clip=clip, embedding=emb, face=self.registry.face
+                    ),
                 )
                 updated += 1
             except Exception as e:
@@ -624,6 +670,23 @@ class Scanner:
                 Path(thumb).unlink(missing_ok=True)
             except Exception as e:
                 print(f"[album-delete] 缩略图删除失败 {thumb}: {e}", flush=True)
+        result.pop("thumbs", None)
+        return result
+
+    def delete_photos(self, ids: list) -> dict:
+        """删除照片：清除数据库记录后，连同原始文件与缩略图一并从磁盘移除。"""
+        result = self.db.delete_photos(ids)
+        for path in result.get("paths", []):
+            try:
+                Path(path).unlink(missing_ok=True)
+            except Exception as e:
+                print(f"[photo-delete] 原始文件删除失败 {path}: {e}", flush=True)
+        for thumb in result.get("thumbs", []):
+            try:
+                Path(thumb).unlink(missing_ok=True)
+            except Exception as e:
+                print(f"[photo-delete] 缩略图删除失败 {thumb}: {e}", flush=True)
+        result.pop("paths", None)
         result.pop("thumbs", None)
         return result
 
@@ -647,38 +710,121 @@ class Scanner:
 
     def _run(self, job: ScanJob, root: Path) -> None:
         try:
-            files = []
+            discovered_files = []
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = [d for d in dirnames if not d.startswith(".")]
                 for name in sorted(filenames):
                     if name.startswith("."):
                         continue
                     if Path(name).suffix.lower() in SUPPORTED_EXTS:
-                        files.append(Path(dirpath) / name)
-            job.total_found = len(files)
-            if len(files) > MAX_SCAN_FILES:
-                job.warning = f"发现 {len(files)} 张照片，当前单次最多分析 {MAX_SCAN_FILES} 张，已处理前 {MAX_SCAN_FILES} 张。"
-                files = files[:MAX_SCAN_FILES]
-            job.total = len(files)
+                        discovered_files.append(Path(dirpath) / name)
+            job.total_found = len(discovered_files)
+            files = discovered_files
+            if len(discovered_files) > MAX_SCAN_FILES:
+                job.warning = f"发现 {len(discovered_files)} 张照片，当前单次最多分析 {MAX_SCAN_FILES} 张，已处理前 {MAX_SCAN_FILES} 张。"
+                files = discovered_files[:MAX_SCAN_FILES]
+            job.total = len(files) * 2
             print(f"[scan {job.id}] 发现 {job.total_found} 个文件，处理 {len(files)} 个", flush=True)
 
-            workers = max(2, min(8, (os.cpu_count() or 4) - 1))
+            saved = 0
+            index_started = time.monotonic()
+            batch = []
+            for path in files:
+                item = self._index_file(job, path)
+                if item is None:
+                    continue
+                batch.append(item)
+                if len(batch) >= DB_WRITE_BATCH:
+                    saved += self.db.upsert_photos(batch)
+                    batch.clear()
+            if batch:
+                saved += self.db.upsert_photos(batch)
+                batch.clear()
+            index_elapsed = max(0.001, time.monotonic() - index_started)
+            pruned = self.db.prune_album_missing_paths(
+                job.album_id,
+                str(root),
+                {str(path) for path in discovered_files},
+            )
+            job.deleted = int(pruned.get("deleted", 0))
+            for thumb in pruned.get("thumbs", []):
+                try:
+                    Path(thumb).unlink(missing_ok=True)
+                except Exception as e:
+                    print(f"[scan {job.id}] 缩略图清理失败 {thumb}: {e}", flush=True)
+            print(
+                f"[scan {job.id}] 快速导入完成，索引 {job.indexed} 张，删除失效照片 {job.deleted} 张，"
+                f"{index_elapsed:.1f}s，{job.indexed / index_elapsed:.1f} 张/秒",
+                flush=True,
+            )
+
+            job.phase = "analyzing"
+            worker_cap = DEEP_SCAN_WORKER_CAP if self.registry.deep_enabled else SCAN_WORKER_CAP
+            workers = max(1, min(worker_cap, (os.cpu_count() or 4) - 1, len(files) or 1))
+            analyzed = 0
+            analysis_started = time.monotonic()
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                list(ex.map(lambda p: self._process(job, p), files))
-            self.refresh_categories(str(root), overwrite=True)
+                futures = [ex.submit(self._process, job, path) for path in files]
+                for future in as_completed(futures):
+                    item = future.result()
+                    if item is None:
+                        continue
+                    batch.append(item)
+                    if len(batch) >= DB_WRITE_BATCH:
+                        analyzed += self.db.upsert_photos(batch)
+                        batch.clear()
+                if batch:
+                    analyzed += self.db.upsert_photos(batch)
             self.apply_preference(str(root))  # 重新导入后，累积的审美立即作用到新照片
             job.state = "done"
-            print(f"[scan {job.id}] 完成", flush=True)
+            job.phase = "done"
+            analysis_elapsed = max(0.001, time.monotonic() - analysis_started)
+            print(
+                f"[scan {job.id}] AI 分析完成，写入/更新 {analyzed} 张，"
+                f"{analysis_elapsed:.1f}s，{analyzed / analysis_elapsed:.1f} 张/秒",
+                flush=True,
+            )
         except Exception as e:
             job.state = "error"
             job.error = str(e)
             print(f"[scan {job.id}] 失败: {e}", flush=True)
 
-    def _process(self, job: ScanJob, path: Path) -> None:
+    def _index_file(self, job: ScanJob, path: Path) -> dict | None:
         try:
             spath = str(path)
-            if self.db.has_path(spath):
-                return
+            stat = path.stat()
+            ext = path.suffix.lower()
+            thumb_path = self.thumbs_dir / (hashlib.md5(spath.encode("utf-8")).hexdigest()[:20] + ".jpg")
+            shot_at = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(stat.st_mtime))
+            return {
+                "photo": {
+                    "path": spath,
+                    "filename": path.name,
+                    "ext": ext.lstrip("."),
+                    "size": stat.st_size,
+                    "width": None,
+                    "height": None,
+                    "shot_at": shot_at,
+                    "camera": None,
+                    "phash": None,
+                    "exif_json": None,
+                    "album_id": job.album_id,
+                    "category": None,
+                    "thumb_path": str(thumb_path),
+                    "thumb_ok": 0,
+                    "created_at": time.time(),
+                },
+                "score": None,
+            }
+        except Exception as e:
+            print(f"[index-fail] {path}: {e}", flush=True)
+            return None
+        finally:
+            job.inc(path.name, "indexing")
+
+    def _process(self, job: ScanJob, path: Path) -> dict | None:
+        try:
+            spath = str(path)
             stat = path.stat()
             ext = path.suffix.lower()
             shot_at: str | None = None
@@ -699,9 +845,10 @@ class Scanner:
                     width = width_meta or width
                     height = height_meta or height
                 else:
-                    img = Image.open(path)
-                    width, height = img.size
-                    shot_at, camera, exif_info = self._read_exif(img)
+                    with Image.open(path) as src_img:
+                        width, height = src_img.size
+                        shot_at, camera, exif_info = self._read_exif(src_img)
+                        img = src_img.copy()
                 img = ImageOps.exif_transpose(img)
                 if img.mode != "RGB":
                     img = img.convert("RGB")
@@ -710,11 +857,13 @@ class Scanner:
                     analysis_img.thumbnail((ANALYSIS_LONG_EDGE, ANALYSIS_LONG_EDGE), Image.LANCZOS)
                 clip = self.registry.clip
                 emb = clip.embed_image(analysis_img) if (clip and clip.available()) else None
-                category = classify_category(analysis_img, path, exif_info, clip=clip, embedding=emb)
+                category = classify_category(
+                    analysis_img, path, exif_info, clip=clip, embedding=emb, face=self.registry.face
+                )
                 score = compute_scores(analysis_img, exif_info, category, self.registry, embedding=emb)
                 thumb = analysis_img.copy()
                 thumb.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS)
-                thumb.save(thumb_path, "JPEG", quality=82)
+                thumb.save(thumb_path, "JPEG", quality=78)
                 thumb_ok = 1
                 phash = compute_dhash(thumb)
             except Exception as e:
@@ -723,28 +872,31 @@ class Scanner:
             if not shot_at:
                 shot_at = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(stat.st_mtime))
 
-            self.db.insert_photo(
-                score=score,
-                path=spath,
-                filename=path.name,
-                ext=ext.lstrip("."),
-                size=stat.st_size,
-                width=width,
-                height=height,
-                shot_at=shot_at,
-                camera=camera,
-                phash=phash,
-                exif_json=json.dumps(exif_info, ensure_ascii=False) if exif_info else None,
-                album_id=job.album_id,
-                category=category,
-                thumb_path=str(thumb_path),
-                thumb_ok=thumb_ok,
-                created_at=time.time(),
-            )
+            return {
+                "photo": {
+                    "path": spath,
+                    "filename": path.name,
+                    "ext": ext.lstrip("."),
+                    "size": stat.st_size,
+                    "width": width,
+                    "height": height,
+                    "shot_at": shot_at,
+                    "camera": camera,
+                    "phash": phash,
+                    "exif_json": json.dumps(exif_info, ensure_ascii=False) if exif_info else None,
+                    "album_id": job.album_id,
+                    "category": category,
+                    "thumb_path": str(thumb_path),
+                    "thumb_ok": thumb_ok,
+                    "created_at": time.time(),
+                },
+                "score": score,
+            }
         except Exception as e:
             print(f"[scan-fail] {path}: {e}", flush=True)
+            return None
         finally:
-            job.inc(path.name)
+            job.inc(path.name, "analyzing")
 
     @staticmethod
     def _read_exif(img: Image.Image):

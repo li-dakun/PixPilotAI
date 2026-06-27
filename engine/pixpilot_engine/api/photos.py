@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from ..context import AppContext
 from ..infra.db import MAX_SCAN_FILES
 from .deps import context_dep
-from .schemas import FavoriteRequest, StatusRequest
+from .schemas import DeletePhotosRequest, FavoriteRequest, StatusRequest
 
 router = APIRouter()
 
@@ -37,6 +37,11 @@ def photo_detail(photo_id: int, ctx: AppContext = Depends(context_dep)) -> dict:
 def set_favorite(req: FavoriteRequest, ctx: AppContext = Depends(context_dep)) -> dict:
     ctx.scanner.db.set_favorite(req.ids, req.favorite)
     return {"updated": len(req.ids), "favorite": req.favorite}
+
+
+@router.post("/photos/delete")
+def delete_photos(req: DeletePhotosRequest, ctx: AppContext = Depends(context_dep)) -> dict:
+    return ctx.scanner.delete_photos(req.ids)
 
 
 @router.post("/photos/status")

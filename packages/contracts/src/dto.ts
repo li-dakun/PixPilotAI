@@ -68,6 +68,28 @@ export interface ReweightResult {
   updated: number
 }
 
+/** 评分规则组：维度键 → 权重百分比（前端以滑杆调整）。 */
+export type ScoringRuleGroup = Record<string, number>
+
+/** 评分规则配置：general=三大维度相对权重；其余为各维度子类型权重。 */
+export interface ScoringRules {
+  general: ScoringRuleGroup
+  technical: ScoringRuleGroup
+  composition: ScoringRuleGroup
+  aesthetic: ScoringRuleGroup
+}
+
+export interface ScoringRulesDto {
+  rules: ScoringRules
+  /** 各组子类型的中文标签，由引擎下发，前端直接渲染。 */
+  labels: Record<keyof ScoringRules, Record<string, string>>
+  defaults: ScoringRules
+  /** 是否已被用户自定义（false 时引擎沿用场景自适应权重）。 */
+  customized: boolean
+  /** 保存时即时重算的照片数（仅 save 返回）。 */
+  updated?: number
+}
+
 export interface AlbumDto {
   id: number
   name: string
@@ -104,9 +126,13 @@ export interface ScanStatusDto {
   id: string
   root: string
   state: 'running' | 'done' | 'error'
+  phase?: 'indexing' | 'analyzing' | 'done'
   total: number
   total_found?: number
   done: number
+  indexed?: number
+  analyzed?: number
+  deleted?: number
   current: string | null
   error: string | null
   warning?: string | null
@@ -235,8 +261,15 @@ export interface AnalysisPipeline {
   aesthetic_score: number
   emotion_score: number
   narrative_score: number
+  moment_score?: number
   total_score: number
   auto_pick: boolean
+}
+
+/** 深度软维度（情绪 / 叙事 / 决定性瞬间）：CLIP 零样本评分。 */
+export interface SoftDimension {
+  score: number
+  source?: string
 }
 
 export interface ModelStatusItem {
@@ -298,6 +331,9 @@ export interface PackDownloadResult {
   downloaded?: string[]
   failed?: { path: string; error: string }[]
   needs_download?: boolean
+  /** Pro 增强版需 GPU：当前电脑不支持 GPU 时禁止下载/切换，置为 true。 */
+  gpu_unsupported?: boolean
+  gpu?: GpuStatus
   reason?: string
   active_pack?: string
   packs: ModelPack[]
@@ -371,6 +407,9 @@ export interface ScoreDetail {
   pipeline?: AnalysisPipeline
   deep_models?: DeepModelScore[]
   face?: FaceInfo
+  emotion?: SoftDimension
+  narrative?: SoftDimension
+  moment?: SoftDimension
 }
 
 export interface RescoreResult {
@@ -414,6 +453,10 @@ export interface DeleteAlbumResult {
   deleted: boolean
   photo_count: number
   path: string
+}
+
+export interface DeletePhotosResult {
+  deleted: number
 }
 
 export interface RebuildCategoriesResult {

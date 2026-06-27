@@ -104,6 +104,15 @@ export interface PluginLaunchRequest {
 export interface PluginLaunchResult {
   launched: boolean
   host: 'photoshop'
-  code?: 'photoshop_missing' | 'plugin_missing' | 'photo_required' | 'launch_failed' | 'accessibility_denied'
+  code?:
+    | 'photoshop_missing'
+    | 'plugin_missing'
+    | 'photo_required'
+    | 'launch_failed'
+    | 'accessibility_denied'
+    | 'no_result'
+    | 'ingest_failed'
   message: string
+  /** Portraiture 应用后写回项目的修图结果（引擎相对地址，如 /retouched/ed-3-port-xxx.jpg）。 */
+  result_url?: string
 }

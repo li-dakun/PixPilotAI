@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import argparse
+import os
+import threading
+import time
 from pathlib import Path
 
 from .app import create_app
@@ -14,13 +17,76 @@ from .context import build_context
 from .domain.scanning import HAS_HEIF, HAS_RAWPY
 
 
+def _exit_orphan() -> None:
+    print("[engine] 父进程已退出，引擎自动结束以释放内存", flush=True)
+    os._exit(0)
+
+
+def _watch_parent(parent_pid: int) -> None:
+    """父进程（Electron 主进程）一旦消失就自杀，避免成为吃内存的孤儿进程。
+
+    这是孤儿回收的最后一道防线：Electron 被强杀（dev 热重启、崩溃）时来不及发清理
+    信号，子进程会被 launchd 收养（getppid()==1）。完全不依赖收到任何信号。
+
+    macOS 下可用 kqueue NOTE_EXIT 时用于更快感知退出，但绝不无限阻塞：
+    每 2 秒仍强制校验一次 PPID / parent PID。这样即使 kqueue 注册或系统事件在
+    某些开发重启路径下没有唤醒，也不会留下高内存孤儿进程。
+    """
+    kq = None
+    try:
+        import select
+
+        kq = select.kqueue()
+        ev = select.kevent(
+            parent_pid,
+            filter=select.KQ_FILTER_PROC,
+            flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+            fflags=select.KQ_NOTE_EXIT,
+        )
+        # 注册即生效；若父进程此刻已不在，control 会抛 ProcessLookupError。
+        kq.control([ev], 0, 0)
+    except ProcessLookupError:
+        _exit_orphan()
+        return
+    except (AttributeError, OSError):
+        kq = None  # kqueue 不可用 → 轮询兜底
+
+    while True:
+        orphaned = os.getppid() != parent_pid  # 已被 init/launchd 收养 → 父进程没了
+        if not orphaned:
+            try:
+                os.kill(parent_pid, 0)  # 仅探测存活，不真正发信号
+            except OSError:
+                orphaned = True
+        if orphaned:
+            _exit_orphan()
+        if kq is not None:
+            try:
+                if kq.control(None, 1, 2):
+                    _exit_orphan()
+            except OSError:
+                # kqueue 自身异常时继续走轮询，不让看门狗线程提前死亡。
+                kq = None
+            continue
+        time.sleep(2)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="pixpilot_engine")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--bundled-models", default=None, help="打包内置模型根目录（只读，缺模型时回退）")
+    ap.add_argument("--parent-pid", type=int, default=None, help="父进程 PID，消失则自动退出")
     args = ap.parse_args()
 
-    settings = Settings(data_dir=Path(args.data_dir), port=args.port)
+    if args.parent_pid:
+        threading.Thread(target=_watch_parent, args=(args.parent_pid,), daemon=True).start()
+
+    settings = Settings(
+        data_dir=Path(args.data_dir),
+        port=args.port,
+        bundled_models=Path(args.bundled_models) if args.bundled_models else None,
+    )
     build_context(settings)
     app = create_app()
 
